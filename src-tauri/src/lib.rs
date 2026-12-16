@@ -1,0 +1,391 @@
+mod lrc;
+mod lyrics;
+mod source;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tokio::sync::Mutex;
+
+use lyrics::{Lyrics, LyricsService};
+use source::spotify::{self, Spotify};
+use source::{MusicSource, Playback, PlayerCommand, TrackInfo};
+
+/// Сколько следующих треков очереди подгружать заранее.
+const PREFETCH_AHEAD: usize = 3;
+const POLL_INTERVAL: Duration = Duration::from_millis(1000);
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct Settings {
+    spotify_client_id: Option<String>,
+    /// Сдвиг текста относительно музыки для отдельных песен, мс.
+    #[serde(default)]
+    offsets: HashMap<String, i64>,
+}
+
+struct AppState {
+    spotify: Arc<Spotify>,
+    lyrics: Arc<LyricsService>,
+    settings: Mutex<Settings>,
+    settings_path: PathBuf,
+    last_playback: Mutex<Option<Playback>>,
+    interactive: AtomicBool,
+}
+
+impl AppState {
+    fn source(&self) -> Arc<dyn MusicSource> {
+        self.spotify.clone()
+    }
+
+    async fn save_settings(&self) {
+        let s = self.settings.lock().await.clone();
+        if let Some(dir) = self.settings_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(&s) {
+            let _ = std::fs::write(&self.settings_path, json);
+        }
+    }
+}
+
+type State<'a> = tauri::State<'a, Arc<AppState>>;
+
+#[derive(Serialize, Clone)]
+struct LyricsEvent {
+    track_id: String,
+    lyrics: Lyrics,
+    offset_ms: i64,
+}
+
+#[derive(Serialize)]
+struct Status {
+    source: &'static str,
+    authorized: bool,
+    client_id: Option<String>,
+    redirect_uri: &'static str,
+}
+
+#[derive(Serialize)]
+struct LibraryItem {
+    track: TrackInfo,
+    /// synced | plain | instrumental | not_found | null (ещё не загружен)
+    lyrics: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct Library {
+    queue: Vec<LibraryItem>,
+    recent: Vec<LibraryItem>,
+}
+
+fn lyrics_kind(l: &Lyrics) -> &'static str {
+    match l {
+        Lyrics::Synced { .. } => "synced",
+        Lyrics::Plain { .. } => "plain",
+        Lyrics::Instrumental => "instrumental",
+        Lyrics::NotFound => "not_found",
+    }
+}
+
+// ---------- Команды для интерфейса ----------
+
+#[tauri::command]
+async fn get_status(state: State<'_>) -> Result<Status, String> {
+    Ok(Status {
+        source: state.source().name(),
+        authorized: state.spotify.is_authorized().await,
+        client_id: state.settings.lock().await.spotify_client_id.clone(),
+        redirect_uri: spotify::REDIRECT_URI,
+    })
+}
+
+#[tauri::command]
+async fn set_client_id(state: State<'_>, client_id: String) -> Result<(), String> {
+    let id = Some(client_id.trim().to_string()).filter(|s| !s.is_empty());
+    state.settings.lock().await.spotify_client_id = id.clone();
+    state.save_settings().await;
+    state.spotify.set_client_id(id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn spotify_login(app: AppHandle, state: State<'_>) -> Result<(), String> {
+    state
+        .spotify
+        .login(|url| {
+            use tauri_plugin_opener::OpenerExt;
+            if let Err(e) = app.opener().open_url(url, None::<&str>) {
+                eprintln!("не удалось открыть браузер: {e}");
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("auth", true);
+    Ok(())
+}
+
+#[tauri::command]
+async fn spotify_logout(app: AppHandle, state: State<'_>) -> Result<(), String> {
+    state.spotify.logout().await;
+    *state.last_playback.lock().await = None;
+    let _ = app.emit("auth", false);
+    let _ = app.emit("playback", None::<Playback>);
+    Ok(())
+}
+
+#[tauri::command]
+async fn current_playback(state: State<'_>) -> Result<Option<Playback>, String> {
+    Ok(state.last_playback.lock().await.clone())
+}
+
+#[tauri::command]
+async fn lyrics_for(state: State<'_>, track: TrackInfo) -> Result<LyricsEvent, String> {
+    let lyrics = state.lyrics.get(&track).await;
+    let offset_ms = state.settings.lock().await.offsets.get(&track.id).copied().unwrap_or(0);
+    Ok(LyricsEvent { track_id: track.id, lyrics, offset_ms })
+}
+
+#[tauri::command]
+async fn library(state: State<'_>) -> Result<Library, String> {
+    let source = state.source();
+    let (queue, recent) = tokio::join!(source.queue(), source.recent());
+    let mut out = Library { queue: vec![], recent: vec![] };
+    for (tracks, dest) in [(queue, &mut out.queue), (recent, &mut out.recent)] {
+        for track in tracks.unwrap_or_default().into_iter().take(10) {
+            let lyrics = state.lyrics.cached(&track.id).await.map(|l| lyrics_kind(&l));
+            dest.push(LibraryItem { track, lyrics });
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn player_control(state: State<'_>, command: PlayerCommand) -> Result<(), String> {
+    state.source().control(command).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_offset(state: State<'_>, track_id: String, offset_ms: i64) -> Result<(), String> {
+    {
+        let mut s = state.settings.lock().await;
+        if offset_ms == 0 {
+            s.offsets.remove(&track_id);
+        } else {
+            s.offsets.insert(track_id, offset_ms);
+        }
+    }
+    state.save_settings().await;
+    Ok(())
+}
+
+#[tauri::command]
+fn show_overlay(app: AppHandle) -> Result<(), String> {
+    let overlay = overlay_window(&app)?;
+    place_bottom_center(&overlay);
+    overlay.show().map_err(|e| e.to_string())?;
+    let state = app.state::<Arc<AppState>>();
+    apply_interactive(&app, state.interactive.load(Ordering::Relaxed));
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_overlay(app: AppHandle) -> Result<(), String> {
+    overlay_window(&app)?.hide().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_menu(app: AppHandle) -> Result<(), String> {
+    let main = app.get_webview_window("main").ok_or("нет главного окна")?;
+    main.show().map_err(|e| e.to_string())?;
+    main.unminimize().map_err(|e| e.to_string())?;
+    main.set_focus().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_interactive(app: AppHandle, interactive: bool) {
+    apply_interactive(&app, interactive);
+}
+
+// ---------- Окно оверлея ----------
+
+fn overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    app.get_webview_window("overlay").ok_or_else(|| "нет окна оверлея".to_string())
+}
+
+/// В обычном режиме окно «сквозное»: мышь кликает в окна под ним.
+/// В интерактивном (Ctrl+Shift+L) окно ловит мышь и показывает кнопки.
+fn apply_interactive(app: &AppHandle, interactive: bool) {
+    let state = app.state::<Arc<AppState>>();
+    state.interactive.store(interactive, Ordering::Relaxed);
+    if let Ok(overlay) = overlay_window(app) {
+        let _ = overlay.set_ignore_cursor_events(!interactive);
+        if interactive {
+            let _ = overlay.set_focus();
+        }
+    }
+    let _ = app.emit("overlay-interactive", interactive);
+}
+
+fn place_bottom_center(window: &WebviewWindow) {
+    let Ok(Some(monitor)) = window.current_monitor().or_else(|_| window.primary_monitor()) else {
+        return;
+    };
+    let Ok(size) = window.outer_size() else { return };
+    let area = monitor.work_area();
+    let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
+    let y = area.position.y + area.size.height as i32 - size.height as i32 - 40;
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+}
+
+// ---------- Опрос плеера ----------
+
+/// Раз в секунду спрашиваем источник, что играет, и рассылаем окнам.
+/// При смене трека загружаем текст и заранее подтягиваем тексты из очереди.
+async fn poll_loop(app: AppHandle, state: Arc<AppState>) {
+    let mut last_track: Option<String> = None;
+    let mut was_authorized = state.spotify.is_authorized().await;
+
+    loop {
+        let authorized = state.spotify.is_authorized().await;
+        if authorized != was_authorized {
+            let _ = app.emit("auth", authorized);
+            was_authorized = authorized;
+        }
+        if !authorized {
+            last_track = None;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+
+        let source = state.source();
+        let mut delay = POLL_INTERVAL;
+        match source.playback().await {
+            Ok(pb) => {
+                *state.last_playback.lock().await = pb.clone();
+                let _ = app.emit("playback", &pb);
+
+                let track = pb.and_then(|p| p.track);
+                let track_id = track.as_ref().map(|t| t.id.clone());
+                if track_id != last_track {
+                    last_track = track_id;
+                    if let Some(track) = track {
+                        tauri::async_runtime::spawn(load_lyrics(app.clone(), state.clone(), track));
+                    }
+                }
+            }
+            Err(source::SourceError::RateLimited(secs)) => delay = Duration::from_secs(secs),
+            Err(source::SourceError::NotAuthorized) => {}
+            Err(e) => {
+                eprintln!("playback: {e}");
+                delay = Duration::from_secs(3);
+            }
+        }
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn load_lyrics(app: AppHandle, state: Arc<AppState>, track: TrackInfo) {
+    let lyrics = state.lyrics.get(&track).await;
+    let offset_ms = state.settings.lock().await.offsets.get(&track.id).copied().unwrap_or(0);
+    let _ = app.emit("lyrics", LyricsEvent { track_id: track.id.clone(), lyrics, offset_ms });
+
+    // Текущий трек готов — теперь тексты следующих песен, чтобы при
+    // переключении не было паузы.
+    if let Ok(queue) = state.source().queue().await {
+        for next in queue.into_iter().filter(|t| t.id != track.id).take(PREFETCH_AHEAD) {
+            state.lyrics.get(&next).await;
+        }
+    }
+}
+
+// ---------- Запуск ----------
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let toggle_interactive = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
+    let toggle_overlay = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyH);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if shortcut == &toggle_interactive {
+                        let on = app.state::<Arc<AppState>>().interactive.load(Ordering::Relaxed);
+                        apply_interactive(app, !on);
+                    } else if shortcut == &toggle_overlay {
+                        if let Ok(w) = overlay_window(app) {
+                            if w.is_visible().unwrap_or(false) {
+                                let _ = w.hide();
+                            } else {
+                                let _ = show_overlay(app.clone());
+                            }
+                        }
+                    }
+                })
+                .build(),
+        )
+        .setup(move |app| {
+            let config_dir = app.path().app_config_dir()?;
+            let cache_dir = app.path().app_cache_dir()?;
+            let settings_path = config_dir.join("settings.json");
+            let mut settings: Settings = std::fs::read(&settings_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            if settings.spotify_client_id.is_none() {
+                settings.spotify_client_id = std::env::var("SPOTIFY_CLIENT_ID").ok();
+            }
+
+            let http = reqwest::Client::builder()
+                .user_agent(concat!("Podpevka/", env!("CARGO_PKG_VERSION"), " (lyrics overlay)"))
+                .timeout(Duration::from_secs(10))
+                .build()?;
+
+            let state = Arc::new(AppState {
+                spotify: Arc::new(Spotify::new(http.clone(), settings.spotify_client_id.clone(), config_dir)),
+                lyrics: Arc::new(LyricsService::new(http, cache_dir)),
+                settings: Mutex::new(settings),
+                settings_path,
+                last_playback: Mutex::new(None),
+                interactive: AtomicBool::new(false),
+            });
+            app.manage(state.clone());
+
+            // На Wayland глобальные клавиши могут быть недоступны — это не повод падать.
+            for sc in [toggle_interactive, toggle_overlay] {
+                if let Err(e) = app.global_shortcut().register(sc) {
+                    eprintln!("горячая клавиша не зарегистрирована: {e}");
+                }
+            }
+
+            tauri::async_runtime::spawn(poll_loop(app.handle().clone(), state));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            set_client_id,
+            spotify_login,
+            spotify_logout,
+            current_playback,
+            lyrics_for,
+            library,
+            player_control,
+            set_offset,
+            show_overlay,
+            hide_overlay,
+            open_menu,
+            set_interactive,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

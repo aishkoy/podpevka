@@ -1,0 +1,307 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
+  import { formatTime, positionAt } from "$lib/karaoke";
+  import type { LibraryItem, LyricsKind, Playback, Status } from "$lib/types";
+
+  let status = $state<Status | null>(null);
+  let playback = $state<Playback | null>(null);
+  let queue = $state<LibraryItem[]>([]);
+  let recent = $state<LibraryItem[]>([]);
+  let clientId = $state("");
+  let busy = $state(false);
+  let error = $state("");
+  let now = $state(Date.now());
+
+  const track = $derived(playback?.track ?? null);
+  const position = $derived(positionAt(playback, now));
+
+  const badges: Record<LyricsKind, { label: string; cls: string }> = {
+    synced: { label: "караоке", cls: "synced" },
+    plain: { label: "только текст", cls: "plain" },
+    instrumental: { label: "инструментал", cls: "none" },
+    not_found: { label: "нет текста", cls: "none" },
+  };
+
+  async function refreshStatus() {
+    status = await invoke<Status>("get_status");
+    clientId = status.client_id ?? "";
+  }
+
+  async function refreshLibrary() {
+    if (!status?.authorized) return;
+    try {
+      const lib = await invoke<{ queue: LibraryItem[]; recent: LibraryItem[] }>("library");
+      queue = lib.queue;
+      recent = lib.recent;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function run(action: () => Promise<unknown>) {
+    busy = true;
+    error = "";
+    try {
+      await action();
+      await refreshStatus();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  const saveClientId = () => run(() => invoke("set_client_id", { clientId }));
+  const login = () => run(() => invoke("spotify_login"));
+  const logout = () => run(() => invoke("spotify_logout"));
+  const showOverlay = () => run(() => invoke("show_overlay"));
+
+  onMount(() => {
+    refreshStatus().then(refreshLibrary);
+    let lastTrack: string | undefined;
+    invoke<Playback | null>("current_playback").then((pb) => {
+      playback = pb;
+      lastTrack = pb?.track?.id;
+    });
+    const unlisten = Promise.all([
+      listen<Playback | null>("playback", (e) => {
+        playback = e.payload;
+        const id = e.payload?.track?.id;
+        if (id !== lastTrack) {
+          lastTrack = id;
+          // Тексты следующих песен подгружаются в фоне — обновим метки чуть позже.
+          setTimeout(refreshLibrary, 2500);
+        }
+      }),
+      listen<boolean>("auth", () => refreshStatus().then(refreshLibrary)),
+    ]);
+    const timer = setInterval(() => (now = Date.now()), 500);
+    const libTimer = setInterval(refreshLibrary, 15000);
+    return () => {
+      clearInterval(timer);
+      clearInterval(libTimer);
+      unlisten.then((fns) => fns.forEach((f) => f()));
+    };
+  });
+</script>
+
+{#snippet trackRow(item: LibraryItem, n: number)}
+  <li class="row">
+    <span class="num">{n}</span>
+    <div class="meta">
+      <span class="title">{item.track.title}</span>
+      <span class="sub">{item.track.artists.join(", ")}</span>
+    </div>
+    {#if item.lyrics}
+      <span class="badge {badges[item.lyrics].cls}">{badges[item.lyrics].label}</span>
+    {:else}
+      <span class="badge none">ещё не загружен</span>
+    {/if}
+  </li>
+{/snippet}
+
+<div class="app">
+  <nav class="side" aria-label="Источники">
+    <div class="brand">Подпевка</div>
+
+    <div class="group">
+      <div class="label">Источник</div>
+      <div class="source active">
+        <span class="dot" class:on={status?.authorized}></span>
+        <span class="grow">Spotify</span>
+        <span class="state">{status?.authorized ? "подключено" : "не подключено"}</span>
+      </div>
+      <div class="source" aria-disabled="true">
+        <span class="dot ring"></span>
+        <span class="grow">Яндекс Музыка</span>
+        <span class="state">скоро</span>
+      </div>
+    </div>
+
+    {#if status?.authorized}
+      <div class="group">
+        <div class="label">Играет на устройстве</div>
+        <div class="device">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2"></rect><path d="M11 18h2"></path></svg>
+          <div class="meta">
+            <span>{playback?.device?.name ?? "Ничего не играет"}</span>
+            <span class="sub">{playback?.device ? "синхронизировано" : "включи музыку на телефоне"}</span>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <div class="foot">
+      <span class="sub">Ctrl+Shift+L — кнопки на тексте</span>
+      <span class="sub">Ctrl+Shift+H — показать/скрыть текст</span>
+      {#if status?.authorized}
+        <button class="link" onclick={logout} disabled={busy}>Выйти из Spotify</button>
+      {/if}
+    </div>
+  </nav>
+
+  <main class="main">
+    {#if error}
+      <p class="error" role="alert">{error}</p>
+    {/if}
+
+    {#if status && !status.client_id}
+      <section class="card setup">
+        <h1>Подключение Spotify</h1>
+        <ol>
+          <li>Открой <b>developer.spotify.com/dashboard</b> и создай приложение (Create app).</li>
+          <li>В поле Redirect URI добавь: <code>{status.redirect_uri}</code></li>
+          <li>В разделе APIs отметь <b>Web API</b> и сохрани.</li>
+          <li>Скопируй <b>Client ID</b> из настроек приложения и вставь сюда.</li>
+        </ol>
+        <form class="inline" onsubmit={(e) => { e.preventDefault(); saveClientId(); }}>
+          <label for="cid">Client ID</label>
+          <input id="cid" bind:value={clientId} placeholder="например, 3f9c…" autocomplete="off" />
+          <button class="primary" disabled={busy || !clientId.trim()}>Сохранить</button>
+        </form>
+      </section>
+    {:else if status && !status.authorized}
+      <section class="card setup">
+        <h1>Войди в Spotify</h1>
+        <p class="sub">Откроется браузер. После входа вернись сюда — музыка с телефона появится сама.</p>
+        <div class="inline">
+          <button class="primary" onclick={login} disabled={busy}>{busy ? "Жду вход в браузере…" : "Войти в Spotify"}</button>
+          <button class="link" onclick={() => (status = status && { ...status, client_id: null })}>Изменить Client ID</button>
+        </div>
+      </section>
+    {:else if status}
+      <section class="card now" aria-label="Сейчас играет">
+        {#if track?.image_url}
+          <img class="cover" src={track.image_url} alt="" />
+        {:else}
+          <div class="cover empty" aria-hidden="true">
+            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.6"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+          </div>
+        {/if}
+        <div class="meta grow">
+          <span class="eyebrow">{track ? `Сейчас играет · ${playback?.device?.name ?? ""}` : "Ничего не играет"}</span>
+          <span class="big">{track?.title ?? "Включи песню на телефоне"}</span>
+          {#if track}
+            <span class="sub">{track.artists.join(", ")} · {track.album}</span>
+            <div class="mini-progress">
+              <div class="track"><div class="fill" style:width={`${(position / track.duration_ms) * 100}%`}></div></div>
+              <span class="sub mono">{formatTime(position)} / {formatTime(track.duration_ms)}</span>
+            </div>
+          {/if}
+        </div>
+        <button class="primary" onclick={showOverlay} disabled={busy}>Показать текст</button>
+      </section>
+
+      <div class="lists">
+        <section aria-label="Очередь">
+          <h2>Дальше в очереди</h2>
+          {#if queue.length}
+            <ul>{#each queue as item, i (item.track.id + i)}{@render trackRow(item, i + 1)}{/each}</ul>
+          {:else}
+            <p class="sub">Очередь пуста</p>
+          {/if}
+        </section>
+        <section aria-label="Недавние">
+          <h2>Недавно слушала</h2>
+          {#if recent.length}
+            <ul>{#each recent as item, i (item.track.id)}{@render trackRow(item, i + 1)}{/each}</ul>
+          {:else}
+            <p class="sub">Пока пусто</p>
+          {/if}
+        </section>
+      </div>
+    {/if}
+  </main>
+</div>
+
+<style>
+  :global(body) { background: var(--bg); }
+  .app { display: flex; min-height: 100vh; }
+  .side {
+    width: 260px;
+    flex-shrink: 0;
+    background: var(--panel);
+    padding: 24px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+  .brand { font-size: 20px; font-weight: 800; }
+  .group { display: flex; flex-direction: column; gap: 8px; }
+  .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 1px; }
+  .source, .device {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    font-size: 15px;
+  }
+  .source.active { border-color: var(--accent); background: #25223a; }
+  .source[aria-disabled="true"] { color: var(--muted); }
+  .device { background: var(--panel-2); border-color: transparent; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--accent); }
+  .dot.ring { background: transparent; border: 2px solid #6b6f82; }
+  .state { font-size: 12px; color: var(--muted); }
+  .source.active .state { color: var(--accent); }
+  .grow { flex-grow: 1; min-width: 0; }
+  .foot { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
+  .main { flex-grow: 1; min-width: 0; padding: 28px 32px; display: flex; flex-direction: column; gap: 22px; }
+  .card { background: var(--panel); border-radius: 14px; padding: 20px; }
+  .setup h1 { margin: 0 0 12px; font-size: 24px; }
+  .setup ol { margin: 0 0 18px; padding-left: 20px; line-height: 1.7; color: #d6d5e4; }
+  code { background: var(--panel-2); padding: 2px 6px; border-radius: 4px; user-select: all; }
+  .inline { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  label { font-size: 14px; color: var(--muted); }
+  input {
+    flex: 1 1 260px;
+    height: 44px;
+    padding: 0 14px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+  }
+  .primary {
+    height: 44px;
+    padding: 0 22px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .primary:disabled { opacity: 0.6; cursor: default; }
+  .link { border: 0; background: none; color: var(--accent); padding: 0; text-align: left; cursor: pointer; text-decoration: underline; }
+  .now { display: flex; align-items: center; gap: 20px; }
+  .cover { width: 96px; height: 96px; border-radius: 10px; object-fit: cover; flex-shrink: 0; }
+  .cover.empty { background: #2e2c48; display: flex; align-items: center; justify-content: center; }
+  .meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .eyebrow { font-size: 12px; color: var(--accent); text-transform: uppercase; letter-spacing: 1px; }
+  .big { font-size: 24px; font-weight: 700; }
+  .sub { font-size: 13px; color: var(--muted); }
+  .mono { font-variant-numeric: tabular-nums; }
+  .mini-progress { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+  .mini-progress .track { width: 260px; height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
+  .mini-progress .fill { height: 100%; background: var(--accent); }
+  .lists { display: flex; gap: 24px; flex-wrap: wrap; }
+  .lists section { flex: 1 1 300px; min-width: 0; }
+  h2 { margin: 0 0 10px; font-size: 16px; }
+  ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--panel); }
+  .num { width: 18px; font-size: 13px; color: #6b6f82; }
+  .row .meta { flex-grow: 1; }
+  .title { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge { font-size: 11px; padding: 4px 8px; border-radius: 999px; white-space: nowrap; }
+  .badge.synced { background: var(--badge-synced-bg); color: var(--accent); }
+  .badge.plain { background: var(--badge-plain-bg); color: var(--badge-plain-fg); }
+  .badge.none { background: var(--panel-2); color: var(--muted); }
+  .error { margin: 0; padding: 12px 14px; border-radius: 10px; background: #3a1f2a; color: #ffd0da; }
+</style>

@@ -1,0 +1,19 @@
+/* Тема «Лаванда»: шрифт Rubik, лавандовый акцент. */
+:root {
+  --accent: #b9a6ff;
+  --accent-ink: #14121f;
+  --bg: #16171f;
+  --panel: #1c1d29;
+  --panel-2: #232433;
+  --line: #2f3142;
+  --text: #ecebf5;
+  --muted: #a3a3b8;
+  --badge-synced-bg: #2a2540;
+  --badge-plain-bg: #3a3420;
+  --badge-plain-fg: #ffd166;
+  font-family: "Rubik", system-ui, sans-serif;
+  color: var(--text);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+button { font: inherit; }
