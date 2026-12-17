@@ -1,3 +1,4 @@
+mod listcache;
 mod lrc;
 mod lyrics;
 mod source;
@@ -13,13 +14,22 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, Webvie
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tokio::sync::Mutex;
 
+use listcache::ListCache;
 use lyrics::{Lyrics, LyricsService};
 use source::spotify::{self, Spotify};
 use source::{MusicSource, Playback, PlayerCommand, TrackInfo};
 
 /// Сколько следующих треков очереди подгружать заранее.
 const PREFETCH_AHEAD: usize = 3;
-const POLL_INTERVAL: Duration = Duration::from_millis(1000);
+/// Как часто спрашивать Spotify, что играет: пока музыка идёт — часто, ради
+/// синхронизации; на паузе и без плеера — реже, чтобы не тратить лимит запросов.
+const POLL_PLAYING: Duration = Duration::from_millis(1000);
+const POLL_PAUSED: Duration = Duration::from_secs(3);
+const POLL_IDLE: Duration = Duration::from_secs(6);
+/// Сколько живут списки, если трек не меняется: очередь можно поправить
+/// с телефона, а «недавно прослушанное» без смены трека почти не меняется.
+const QUEUE_TTL: Duration = Duration::from_secs(120);
+const RECENT_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Settings {
@@ -72,11 +82,30 @@ struct AppState {
     settings_path: PathBuf,
     last_playback: Mutex<Option<Playback>>,
     interactive: AtomicBool,
+    queue: ListCache,
+    recent: ListCache,
 }
 
 impl AppState {
     fn source(&self) -> Arc<dyn MusicSource> {
         self.spotify.clone()
+    }
+
+    async fn current_track_id(&self) -> Option<String> {
+        self.last_playback.lock().await.as_ref().and_then(|p| p.track.as_ref()).map(|t| t.id.clone())
+    }
+
+    /// Очередь из кэша: её же берёт и подгрузка текстов, и меню.
+    async fn queue(&self, force: bool) -> (Vec<TrackInfo>, Option<String>) {
+        let track = self.current_track_id().await;
+        let source = self.source();
+        self.queue.get(track.as_deref(), force, || async move { source.queue().await }).await
+    }
+
+    async fn recent(&self, force: bool) -> (Vec<TrackInfo>, Option<String>) {
+        let track = self.current_track_id().await;
+        let source = self.source();
+        self.recent.get(track.as_deref(), force, || async move { source.recent().await }).await
     }
 
     async fn save_settings(&self) {
@@ -191,25 +220,14 @@ async fn lyrics_for(state: State<'_>, track: TrackInfo) -> Result<LyricsEvent, S
 }
 
 #[tauri::command]
-async fn library(state: State<'_>) -> Result<Library, String> {
-    let source = state.source();
-    let (queue, recent) = tokio::join!(source.queue(), source.recent());
-    let mut out = Library { queue: vec![], recent: vec![], queue_error: None, recent_error: None };
-    for (tracks, dest, err) in [
-        (queue, &mut out.queue, &mut out.queue_error),
-        (recent, &mut out.recent, &mut out.recent_error),
-    ] {
-        match tracks {
-            Ok(tracks) => {
-                for track in tracks.into_iter().take(10) {
-                    let lyrics = state.lyrics.cached(&track.id).await.map(|l| lyrics_kind(&l));
-                    dest.push(LibraryItem { track, lyrics });
-                }
-            }
-            Err(e) => {
-                eprintln!("library: {e}");
-                *err = Some(e.to_string());
-            }
+async fn library(state: State<'_>, force: Option<bool>) -> Result<Library, String> {
+    let force = force.unwrap_or(false);
+    let ((queue, queue_error), (recent, recent_error)) = tokio::join!(state.queue(force), state.recent(force));
+    let mut out = Library { queue: vec![], recent: vec![], queue_error, recent_error };
+    for (tracks, dest) in [(queue, &mut out.queue), (recent, &mut out.recent)] {
+        for track in tracks.into_iter().take(10) {
+            let lyrics = state.lyrics.cached(&track.id).await.map(|l| lyrics_kind(&l));
+            dest.push(LibraryItem { track, lyrics });
         }
     }
     Ok(out)
@@ -339,9 +357,14 @@ async fn poll_loop(app: AppHandle, state: Arc<AppState>) {
         }
 
         let source = state.source();
-        let mut delay = POLL_INTERVAL;
+        let mut delay = POLL_PLAYING;
         match source.playback().await {
             Ok(pb) => {
+                delay = match &pb {
+                    Some(p) if p.is_playing => POLL_PLAYING,
+                    Some(_) => POLL_PAUSED,
+                    None => POLL_IDLE,
+                };
                 *state.last_playback.lock().await = pb.clone();
                 let _ = app.emit("playback", &pb);
 
@@ -372,10 +395,9 @@ async fn load_lyrics(app: AppHandle, state: Arc<AppState>, track: TrackInfo) {
 
     // Текущий трек готов — теперь тексты следующих песен, чтобы при
     // переключении не было паузы.
-    if let Ok(queue) = state.source().queue().await {
-        for next in queue.into_iter().filter(|t| t.id != track.id).take(PREFETCH_AHEAD) {
-            state.lyrics.get(&next).await;
-        }
+    let (queue, _) = state.queue(false).await;
+    for next in queue.into_iter().filter(|t| t.id != track.id).take(PREFETCH_AHEAD) {
+        state.lyrics.get(&next).await;
     }
 }
 
@@ -458,6 +480,8 @@ pub fn run() {
                 settings_path,
                 last_playback: Mutex::new(None),
                 interactive: AtomicBool::new(false),
+                queue: ListCache::new(QUEUE_TTL),
+                recent: ListCache::new(RECENT_TTL),
             });
             app.manage(state.clone());
 

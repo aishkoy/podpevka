@@ -68,7 +68,12 @@
     }
   }
 
-  async function refreshLibrary() {
+  /**
+   * Списки берутся из кэша в приложении: в Spotify оно сходит, только если
+   * сменился трек или нажата «Обновить» (force) — иначе Spotify блокирует
+   * за слишком частые запросы.
+   */
+  async function refreshLibrary(force = false) {
     if (!status?.authorized) return;
     try {
       const lib = await invoke<{
@@ -76,7 +81,7 @@
         recent: LibraryItem[];
         queue_error: string | null;
         recent_error: string | null;
-      }>("library");
+      }>("library", { force });
       queue = lib.queue;
       recent = lib.recent;
       queueError = lib.queue_error ?? "";
@@ -113,7 +118,7 @@
       await invoke("player_control", { command: { type: "skip_to", steps: index + 1 } });
       // Пропущенные треки Spotify из очереди убирает — покажем это сразу.
       queue = queue.slice(index + 1);
-      setTimeout(refreshLibrary, 1500);
+      setTimeout(() => refreshLibrary(true), 1500);
     } catch (e) {
       error = String(e);
     } finally {
@@ -122,7 +127,7 @@
   }
 
   onMount(() => {
-    refreshStatus().then(refreshLibrary);
+    refreshStatus().then(() => refreshLibrary());
     invoke<Appearance>("get_appearance").then((a) => (appearance = a)).catch(() => {});
     let lastTrack: string | undefined;
     invoke<Playback | null>("current_playback")
@@ -137,18 +142,18 @@
         const id = e.payload?.track?.id;
         if (id !== lastTrack) {
           lastTrack = id;
-          // Тексты следующих песен подгружаются в фоне — обновим метки чуть позже.
-          setTimeout(refreshLibrary, 2500);
+          // Сменился трек — единственный повод снова спросить Spotify про списки.
+          // Чуть ждём: Spotify не сразу добавляет песню в историю, а тексты
+          // следующих песен как раз успеют подгрузиться.
+          setTimeout(() => refreshLibrary(), 2500);
         }
       }),
-      listen<boolean>("auth", () => refreshStatus().then(refreshLibrary)),
+      listen<boolean>("auth", () => refreshStatus().then(() => refreshLibrary())),
       listen<Appearance>("appearance", (e) => (appearance = e.payload)),
     ]);
     const timer = setInterval(() => (now = Date.now()), 500);
-    const libTimer = setInterval(refreshLibrary, 15000);
     return () => {
       clearInterval(timer);
-      clearInterval(libTimer);
       unlisten.then((fns) => fns.forEach((f) => f()));
     };
   });
@@ -321,22 +326,23 @@
 
       <div class="lists">
         <section aria-label="Очередь">
-          <h2>Дальше в очереди</h2>
-          {#if queueError}
-            <p class="sub">Не удалось загрузить: {queueError}</p>
-          {:else if queue.length}
+          <div class="list-head">
+            <h2>Дальше в очереди</h2>
+            <button class="link" onclick={() => refreshLibrary(true)} title="Спросить Spotify заново">Обновить</button>
+          </div>
+          {#if queueError}<p class="sub warn">{queueError}</p>{/if}
+          {#if queue.length}
             <ul>{#each queue as item, i (item.track.id + i)}{@render queueRow(item, i)}{/each}</ul>
-          {:else}
+          {:else if !queueError}
             <p class="sub">Очередь пуста</p>
           {/if}
         </section>
         <section aria-label="Недавние">
           <h2>Недавно прослушанное</h2>
-          {#if recentError}
-            <p class="sub">Не удалось загрузить: {recentError}</p>
-          {:else if recent.length}
-            <ul>{#each recent as item, i (item.track.id)}{@render trackRow(item, i + 1)}{/each}</ul>
-          {:else}
+          {#if recentError}<p class="sub warn">{recentError}</p>{/if}
+          {#if recent.length}
+            <ul>{#each recent as item, i (item.track.id + i)}{@render trackRow(item, i + 1)}{/each}</ul>
+          {:else if !recentError}
             <p class="sub">Пока пусто</p>
           {/if}
         </section>
@@ -423,6 +429,13 @@
   .lists { display: flex; gap: 24px; flex-wrap: wrap; }
   .lists section { flex: 1 1 300px; min-width: 0; }
   h2 { margin: 0 0 10px; font-size: 16px; }
+  .list-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .link {
+    background: none; border: none; padding: 0; font: inherit; font-size: 13px;
+    color: var(--muted); cursor: pointer;
+  }
+  .link:hover { color: var(--accent); }
+  .warn { color: #ffb4a8; margin: 0 0 8px; }
   ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
   .row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--panel); }
   .row.playable {
