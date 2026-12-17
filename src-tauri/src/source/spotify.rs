@@ -185,8 +185,9 @@ impl Spotify {
         let token = self.access_token().await?;
         let mut req = self.http.request(method.clone(), format!("{API}{path}")).bearer_auth(token);
         if method != Method::GET {
-            // Spotify отвечает 411 на PUT/POST без Content-Length.
-            req = req.body("");
+            // Spotify отвечает 411 на PUT/POST без Content-Length. Пустое тело
+            // hyper считает отсутствующим и заголовок не ставит — задаём явно.
+            req = req.header(reqwest::header::CONTENT_LENGTH, 0);
         }
         let resp = req.send().await?;
         match resp.status() {
@@ -267,6 +268,19 @@ impl MusicSource for Spotify {
             PlayerCommand::Previous => (Method::POST, "/me/player/previous".to_string()),
             PlayerCommand::Seek { position_ms } => {
                 (Method::PUT, format!("/me/player/seek?position_ms={position_ms}"))
+            }
+            PlayerCommand::SkipTo { steps } => {
+                // У Spotify нет «перейти к N-му треку очереди», а запуск трека
+                // по URI сбросил бы плейлист и очередь. Поэтому листаем вперёд
+                // N раз: как если бы человек нажал «следующий» несколько раз.
+                for i in 0..steps.clamp(1, 50) {
+                    if i > 0 {
+                        // Без паузы телефон иногда теряет часть переключений.
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    self.request(Method::POST, "/me/player/next").await?;
+                }
+                return Ok(());
             }
         };
         self.request(method, &path).await.map(|_| ())
