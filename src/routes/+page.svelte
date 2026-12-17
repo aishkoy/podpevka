@@ -4,6 +4,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { formatTime, positionAt } from "$lib/karaoke";
   import type { Appearance, Backdrop, LibraryItem, LyricsKind, Playback, Status } from "$lib/types";
+  import { findUpdate, installUpdate, type UpdateState } from "$lib/updates";
 
   let status = $state<Status | null>(null);
   let playback = $state<Playback | null>(null);
@@ -12,6 +13,23 @@
   let queueError = $state("");
   let recentError = $state("");
   let appearance = $state<Appearance | null>(null);
+  let updateState = $state<UpdateState>({ kind: "none" });
+
+  async function checkUpdates() {
+    if (updateState.kind === "downloading") return;
+    updateState = await findUpdate();
+  }
+
+  async function applyUpdate() {
+    if (updateState.kind !== "available") return;
+    const { update, version } = updateState;
+    updateState = { kind: "downloading", version, percent: null };
+    try {
+      await installUpdate(update, (percent) => (updateState = { kind: "downloading", version, percent }));
+    } catch (e) {
+      updateState = { kind: "error", message: String(e) };
+    }
+  }
 
   const swatches = [
     { name: "Лаванда", color: "#B9A6FF" },
@@ -128,6 +146,9 @@
 
   onMount(() => {
     refreshStatus().then(() => refreshLibrary());
+    checkUpdates();
+    // Приложение может висеть открытым днями — заглядываем раз в 6 часов.
+    const updateTimer = setInterval(checkUpdates, 6 * 60 * 60 * 1000);
     invoke<Appearance>("get_appearance").then((a) => (appearance = a)).catch(() => {});
     let lastTrack: string | undefined;
     invoke<Playback | null>("current_playback")
@@ -154,6 +175,7 @@
     const timer = setInterval(() => (now = Date.now()), 500);
     return () => {
       clearInterval(timer);
+      clearInterval(updateTimer);
       unlisten.then((fns) => fns.forEach((f) => f()));
     };
   });
@@ -271,6 +293,18 @@
   </nav>
 
   <main class="main">
+    {#if updateState.kind === "available"}
+      <div class="update" role="status">
+        <span>Вышла новая версия <b>{updateState.version}</b></span>
+        <button class="primary" onclick={applyUpdate}>Обновить</button>
+      </div>
+    {:else if updateState.kind === "downloading"}
+      <div class="update" role="status">
+        <span>Скачиваю версию {updateState.version}{updateState.percent !== null ? ` — ${updateState.percent}%` : "…"} Приложение перезапустится само.</span>
+      </div>
+    {:else if updateState.kind === "error"}
+      <p class="error" role="alert">Не получилось обновиться: {updateState.message}</p>
+    {/if}
     {#if error}
       <p class="error" role="alert">{error}</p>
     {/if}
@@ -385,6 +419,14 @@
   .source.active .state { color: var(--accent); }
   .grow { flex-grow: 1; min-width: 0; }
   .foot { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
+  .update {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 12px 16px; border-radius: 14px;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    font-size: 14px;
+  }
+  .update .primary { padding: 8px 18px; }
   .main { flex-grow: 1; min-width: 0; padding: 28px 32px; display: flex; flex-direction: column; gap: 22px; }
   .card { background: var(--panel); border-radius: 14px; padding: 20px; }
   .setup h1 { margin: 0 0 12px; font-size: 24px; }

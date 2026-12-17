@@ -86,6 +86,34 @@ GDK_BACKEND=x11 npm run tauri dev
 
 В KDE «поверх всех» можно также включить правилом для окна.
 
+## Обновления
+
+Установленная Подпевка при запуске (и раз в 6 часов) читает `latest.json`
+последнего релиза на GitHub. Если версия новее, в меню появляется плашка
+«Обновить»: установщик скачивается, проверяется по подписи и ставится сам.
+
+**Один раз: ключ подписи.** Без него GitHub не выпустит релиз.
+
+1. В папке проекта: `npx tauri signer generate -w "%USERPROFILE%\.tauri\podpevka.key"`
+   (придумай пароль). Получатся два файла: `podpevka.key` (секретный) и `podpevka.key.pub`.
+2. Содержимое `podpevka.key.pub` — в `src-tauri/tauri.conf.json`, поле `plugins.updater.pubkey`.
+3. На GitHub: Settings → Secrets and variables → Actions → New repository secret:
+   `TAURI_SIGNING_PRIVATE_KEY` — содержимое `podpevka.key`,
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` — пароль.
+4. Сохрани `podpevka.key` и пароль где-нибудь ещё: если их потерять, уже
+   установленные копии не смогут принять следующие обновления.
+
+**Выпустить версию.** Поднять `version` в `package.json`, `src-tauri/Cargo.toml`
+и `src-tauri/tauri.conf.json` (например, 0.3.0), закоммитить и отправить тег:
+
+```
+git tag v0.3.0
+git push origin v0.3.0
+```
+
+Через ~10 минут на странице Releases появится релиз, а установленные копии
+предложат обновиться.
+
 ## Тесты
 
 ```sh

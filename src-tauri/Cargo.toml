@@ -1,6 +1,6 @@
 [package]
 name = "lyrics-overlay"
-version = "0.1.0"
+version = "0.2.0"
 description = "Подпевка: текст песен поверх экрана"
 authors = []
 edition = "2024"
@@ -31,6 +31,8 @@ url = "2"
 rand = "0.9"
 sha2 = "0.10"
 base64 = "0.22"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
