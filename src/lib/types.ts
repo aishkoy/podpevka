@@ -56,3 +56,11 @@ export type PlayerCommand =
   | { type: "previous" }
   | { type: "seek"; position_ms: number }
   | { type: "skip_to"; steps: number };
+
+export type Backdrop = "shadow" | "outline" | "panel";
+
+export interface Appearance {
+  accent: string;
+  backdrop: Backdrop;
+  mini: boolean;
+}

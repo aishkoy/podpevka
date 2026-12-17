@@ -14,7 +14,7 @@
     tokenFill,
     tokenize,
   } from "$lib/karaoke";
-  import type { LyricsEvent, Playback, PlayerCommand } from "$lib/types";
+  import type { Appearance, LyricsEvent, Playback, PlayerCommand } from "$lib/types";
 
   let playback = $state<Playback | null>(null);
   let lyricsEvent = $state<LyricsEvent | null>(null);
@@ -22,6 +22,7 @@
   let interactive = $state(false);
   let now = $state(Date.now());
   let error = $state("");
+  let appearance = $state<Appearance>({ accent: "#B9A6FF", backdrop: "shadow", mini: false });
 
   const track = $derived(playback?.track ?? null);
   const lyrics = $derived(lyricsEvent && track && lyricsEvent.track_id === track.id ? lyricsEvent.lyrics : null);
@@ -100,7 +101,10 @@
         offset = e.payload.offset_ms;
       }),
       listen<boolean>("overlay-interactive", (e) => (interactive = e.payload)),
+      listen<Appearance>("appearance", (e) => (appearance = e.payload)),
     ]);
+
+    invoke<Appearance>("get_appearance").then((a) => (appearance = a)).catch(() => {});
 
     // Окно могло открыться посреди песни: берём то, что уже известно.
     invoke<Playback | null>("current_playback")
@@ -121,7 +125,12 @@
   });
 </script>
 
-<div class="overlay" class:interactive>
+<div
+  class="overlay backdrop-{appearance.backdrop}"
+  class:interactive
+  class:mini={appearance.mini}
+  style:--accent={appearance.accent}
+>
   {#if interactive}
     <div class="topbar" data-tauri-drag-region>
       <span class="pill">
@@ -133,6 +142,11 @@
         <button class="small" onclick={() => shiftOffset(-500)} aria-label="Текст на 0,5 с раньше">−0,5 с</button>
         <span class="offset">{offset === 0 ? "сдвиг 0" : `${offset > 0 ? "+" : "−"}${Math.abs(offset / 1000)} с`}</span>
         <button class="small" onclick={() => shiftOffset(500)} aria-label="Текст на 0,5 с позже">+0,5 с</button>
+        <button
+          class="small"
+          onclick={() => invoke("set_appearance", { appearance: { ...appearance, mini: !appearance.mini } })}
+          aria-pressed={appearance.mini}>{appearance.mini ? "Обычный" : "Мини"}</button
+        >
         <button class="icon" onclick={() => invoke("open_menu")} aria-label="Открыть меню">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h12"></path></svg>
         </button>
@@ -146,13 +160,14 @@
     </div>
   {/if}
 
+  <div class="content">
   <div class="lyrics">
     <!-- При смене строки блок плавно уезжает вверх: прошлая строка уменьшается,
          новая вырастает из маленькой, следующая проявляется. -->
     {#key view.key}
       <div class="stack">
-        <p class="line side prev">{view.prev}</p>
-        <p class="line current" style:font-size={`${fontSize}px`}>
+        {#if !appearance.mini}<p class="line side prev">{view.prev}</p>{/if}
+        <p class="line current" style:font-size={`${appearance.mini ? Math.min(fontSize, 28) : fontSize}px`}>
           {#if view.karaoke}
             {#each tokens as token, k (k)}
               {#if token.space}{token.text}{:else}<span
@@ -165,7 +180,7 @@
             {view.current}
           {/if}
         </p>
-        <p class="line side next">{view.next}</p>
+        {#if !appearance.mini}<p class="line side next">{view.next}</p>{/if}
       </div>
     {/key}
   </div>
@@ -190,13 +205,14 @@
 
   {#if track}
     <div class="progress">
-      <span class="time">{formatTime(position)}</span>
+      {#if !appearance.mini}<span class="time">{formatTime(position)}</span>{/if}
       <button class="bar" class:thick={interactive} onclick={seek} disabled={!interactive} aria-label="Перемотать">
         <span class="fill" style:width={`${duration ? (position / duration) * 100 : 0}%`}></span>
       </button>
-      <span class="time">{formatTime(duration)}</span>
+      {#if !appearance.mini}<span class="time">{formatTime(duration)}</span>{/if}
     </div>
   {/if}
+  </div>
 
   {#if error && interactive}
     <p class="error">{error}</p>
@@ -294,6 +310,61 @@
     from { opacity: 0; }
     to { opacity: 1; }
   }
+  /* ---- Чем отделить текст от фона ---- */
+  /* Обводка: четыре тени без размытия вокруг букв. Через filter, потому что
+     закрашенные слова (background-clip: text) обычная text-shadow перекрывает. */
+  .backdrop-outline .lyrics,
+  .backdrop-outline .progress {
+    filter: drop-shadow(1.5px 0 0 rgba(0, 0, 0, 0.9)) drop-shadow(-1.5px 0 0 rgba(0, 0, 0, 0.9))
+      drop-shadow(0 1.5px 0 rgba(0, 0, 0, 0.9)) drop-shadow(0 -1.5px 0 rgba(0, 0, 0, 0.9));
+  }
+  .backdrop-outline .side {
+    color: rgba(255, 255, 255, 0.85);
+  }
+  .backdrop-outline .word {
+    background-image: linear-gradient(90deg, var(--accent) var(--fill), #fff var(--fill));
+  }
+  /* Подложка: полупрозрачная тёмная плашка под текстом. */
+  .content {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+  }
+  .backdrop-panel .content,
+  .mini .content {
+    width: auto;
+    max-width: 100%;
+    padding: 12px 28px 14px;
+    border-radius: 20px;
+    background: rgba(12, 12, 20, 0.62);
+    backdrop-filter: blur(10px);
+  }
+  .backdrop-panel .side {
+    color: rgba(255, 255, 255, 0.7);
+  }
+
+  /* ---- Мини-режим: только текущая строка ---- */
+  .mini .content {
+    gap: 6px;
+    padding: 8px 26px 10px;
+    border-radius: 28px;
+  }
+  .mini.backdrop-shadow .content {
+    background: rgba(12, 12, 20, 0.55);
+  }
+  .mini .stack {
+    gap: 0;
+  }
+  .mini .progress {
+    margin-top: 0;
+  }
+  .mini .bar:not(.thick) {
+    width: 240px;
+    height: 2px;
+  }
+
   .progress {
     display: flex;
     align-items: center;

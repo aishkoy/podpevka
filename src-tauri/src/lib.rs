@@ -27,6 +27,42 @@ struct Settings {
     /// Сдвиг текста относительно музыки для отдельных песен, мс.
     #[serde(default)]
     offsets: HashMap<String, i64>,
+    #[serde(default)]
+    appearance: Appearance,
+}
+
+/// Как выглядит текст поверх экрана.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Appearance {
+    /// Цвет закрашивания, `#RRGGBB`.
+    accent: String,
+    /// Чем текст отделяется от фона: `shadow` — тень, `outline` — обводка,
+    /// `panel` — полупрозрачная подложка.
+    backdrop: String,
+    /// Мини-режим: только текущая строка.
+    mini: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self { accent: "#B9A6FF".into(), backdrop: "shadow".into(), mini: false }
+    }
+}
+
+impl Appearance {
+    /// Подставляет значения по умолчанию вместо того, что прийти не должно.
+    fn sanitized(mut self) -> Self {
+        let hex = self.accent.len() == 7
+            && self.accent.starts_with('#')
+            && self.accent[1..].chars().all(|c| c.is_ascii_hexdigit());
+        if !hex {
+            self.accent = Appearance::default().accent;
+        }
+        if !["shadow", "outline", "panel"].contains(&self.backdrop.as_str()) {
+            self.backdrop = Appearance::default().backdrop;
+        }
+        self
+    }
 }
 
 struct AppState {
@@ -185,6 +221,31 @@ async fn player_control(state: State<'_>, command: PlayerCommand) -> Result<(), 
 }
 
 #[tauri::command]
+async fn get_appearance(state: State<'_>) -> Result<Appearance, String> {
+    Ok(state.settings.lock().await.appearance.clone())
+}
+
+#[tauri::command]
+async fn set_appearance(app: AppHandle, state: State<'_>, appearance: Appearance) -> Result<Appearance, String> {
+    let appearance = appearance.sanitized();
+    state.settings.lock().await.appearance = appearance.clone();
+    state.save_settings().await;
+    let _ = app.emit("appearance", &appearance);
+    Ok(appearance)
+}
+
+async fn toggle_mini(app: AppHandle) {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    let appearance = {
+        let mut s = state.settings.lock().await;
+        s.appearance.mini = !s.appearance.mini;
+        s.appearance.clone()
+    };
+    state.save_settings().await;
+    let _ = app.emit("appearance", &appearance);
+}
+
+#[tauri::command]
 async fn set_offset(state: State<'_>, track_id: String, offset_ms: i64) -> Result<(), String> {
     {
         let mut s = state.settings.lock().await;
@@ -320,10 +381,33 @@ async fn load_lyrics(app: AppHandle, state: Arc<AppState>, track: TrackInfo) {
 
 // ---------- Запуск ----------
 
+#[cfg(test)]
+mod tests {
+    use super::Appearance;
+
+    #[test]
+    fn appearance_rejects_bad_values() {
+        let bad = Appearance { accent: "red; x".into(), backdrop: "neon".into(), mini: true };
+        let fixed = bad.sanitized();
+        assert_eq!(fixed.accent, "#B9A6FF");
+        assert_eq!(fixed.backdrop, "shadow");
+        assert!(fixed.mini);
+        let good = Appearance { accent: "#7cf2c4".into(), backdrop: "panel".into(), mini: false };
+        assert_eq!(good.clone().sanitized(), good);
+    }
+
+    #[test]
+    fn old_settings_file_still_loads() {
+        let s: super::Settings = serde_json::from_str(r#"{"spotify_client_id":"abc"}"#).unwrap();
+        assert_eq!(s.appearance, Appearance::default());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let toggle_interactive = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
     let toggle_overlay = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyH);
+    let toggle_mini_key = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -344,6 +428,8 @@ pub fn run() {
                                 let _ = show_overlay(app.clone());
                             }
                         }
+                    } else if shortcut == &toggle_mini_key {
+                        tauri::async_runtime::spawn(toggle_mini(app.clone()));
                     }
                 })
                 .build(),
@@ -376,7 +462,7 @@ pub fn run() {
             app.manage(state.clone());
 
             // На Wayland глобальные клавиши могут быть недоступны — это не повод падать.
-            for sc in [toggle_interactive, toggle_overlay] {
+            for sc in [toggle_interactive, toggle_overlay, toggle_mini_key] {
                 if let Err(e) = app.global_shortcut().register(sc) {
                     eprintln!("горячая клавиша не зарегистрирована: {e}");
                 }
@@ -401,6 +487,8 @@ pub fn run() {
             library,
             player_control,
             set_offset,
+            get_appearance,
+            set_appearance,
             show_overlay,
             hide_overlay,
             open_menu,

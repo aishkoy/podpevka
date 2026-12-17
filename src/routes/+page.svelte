@@ -3,7 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { formatTime, positionAt } from "$lib/karaoke";
-  import type { LibraryItem, LyricsKind, Playback, Status } from "$lib/types";
+  import type { Appearance, Backdrop, LibraryItem, LyricsKind, Playback, Status } from "$lib/types";
 
   let status = $state<Status | null>(null);
   let playback = $state<Playback | null>(null);
@@ -11,6 +11,34 @@
   let recent = $state<LibraryItem[]>([]);
   let queueError = $state("");
   let recentError = $state("");
+  let appearance = $state<Appearance | null>(null);
+
+  const swatches = [
+    { name: "Лаванда", color: "#B9A6FF" },
+    { name: "Мята", color: "#7CF2C4" },
+    { name: "Солнце", color: "#FFD166" },
+    { name: "Розовый", color: "#FF8FA3" },
+    { name: "Голубой", color: "#9DB4FF" },
+  ];
+  const backdrops: { value: Backdrop; label: string }[] = [
+    { value: "shadow", label: "Тень" },
+    { value: "outline", label: "Обводка" },
+    { value: "panel", label: "Подложка" },
+  ];
+
+  async function updateAppearance(patch: Partial<Appearance>) {
+    if (!appearance) return;
+    try {
+      appearance = await invoke<Appearance>("set_appearance", { appearance: { ...appearance, ...patch } });
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  // Цвет меню тоже следует выбранному акценту.
+  $effect(() => {
+    if (appearance) document.documentElement.style.setProperty("--accent", appearance.accent);
+  });
   let clientId = $state("");
   let busy = $state(false);
   let error = $state("");
@@ -95,6 +123,7 @@
 
   onMount(() => {
     refreshStatus().then(refreshLibrary);
+    invoke<Appearance>("get_appearance").then((a) => (appearance = a)).catch(() => {});
     let lastTrack: string | undefined;
     invoke<Playback | null>("current_playback")
       .then((pb) => {
@@ -113,6 +142,7 @@
         }
       }),
       listen<boolean>("auth", () => refreshStatus().then(refreshLibrary)),
+      listen<Appearance>("appearance", (e) => (appearance = e.payload)),
     ]);
     const timer = setInterval(() => (now = Date.now()), 500);
     const libTimer = setInterval(refreshLibrary, 15000);
@@ -187,9 +217,48 @@
       </div>
     {/if}
 
+    {#if appearance}
+      <div class="group">
+        <div class="label">Текст на экране</div>
+        <div class="swatches" role="radiogroup" aria-label="Цвет текста">
+          {#each swatches as sw (sw.color)}
+            <button
+              class="swatch"
+              class:picked={appearance.accent.toLowerCase() === sw.color.toLowerCase()}
+              style:background={sw.color}
+              role="radio"
+              aria-checked={appearance.accent.toLowerCase() === sw.color.toLowerCase()}
+              aria-label={sw.name}
+              title={sw.name}
+              onclick={() => updateAppearance({ accent: sw.color })}
+            ></button>
+          {/each}
+          <label class="swatch custom" title="Свой цвет">
+            <span class="visually-hidden">Свой цвет</span>
+            <input type="color" value={appearance.accent} onchange={(e) => updateAppearance({ accent: e.currentTarget.value })} />
+          </label>
+        </div>
+        <div class="segmented" role="radiogroup" aria-label="Фон под текстом">
+          {#each backdrops as b (b.value)}
+            <button
+              role="radio"
+              aria-checked={appearance.backdrop === b.value}
+              class:on={appearance.backdrop === b.value}
+              onclick={() => updateAppearance({ backdrop: b.value })}>{b.label}</button
+            >
+          {/each}
+        </div>
+        <label class="check">
+          <input type="checkbox" checked={appearance.mini} onchange={(e) => updateAppearance({ mini: e.currentTarget.checked })} />
+          Мини-режим: одна строка
+        </label>
+      </div>
+    {/if}
+
     <div class="foot">
       <span class="sub">Ctrl+Shift+L — кнопки на тексте</span>
       <span class="sub">Ctrl+Shift+H — показать/скрыть текст</span>
+      <span class="sub">Ctrl+Shift+M — мини-режим</span>
       {#if status?.authorized}
         <button class="link" onclick={logout} disabled={busy}>Выйти из Spotify</button>
       {/if}
@@ -375,5 +444,36 @@
   .badge.synced { background: var(--badge-synced-bg); color: var(--accent); }
   .badge.plain { background: var(--badge-plain-bg); color: var(--badge-plain-fg); }
   .badge.none { background: var(--panel-2); color: var(--muted); }
+  .swatches { display: flex; gap: 8px; flex-wrap: wrap; }
+  .swatch {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    outline: 2px solid transparent;
+    cursor: pointer;
+  }
+  .swatch.picked { border-color: var(--panel); outline-color: #fff; }
+  .swatch.custom {
+    position: relative;
+    overflow: hidden;
+    background: conic-gradient(#ff8fa3, #ffd166, #7cf2c4, #9db4ff, #b9a6ff, #ff8fa3);
+  }
+  .swatch.custom input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .segmented { display: flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .segmented button {
+    flex: 1;
+    min-height: 36px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .segmented button.on { background: var(--accent); color: var(--accent-ink); font-weight: 500; }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text); cursor: pointer; }
+  .check input { flex: none; width: 18px; height: 18px; padding: 0; margin: 0; accent-color: var(--accent); }
+  .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   .error { margin: 0; padding: 12px 14px; border-radius: 10px; background: #3a1f2a; color: #ffd0da; }
 </style>
