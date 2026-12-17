@@ -78,7 +78,7 @@ impl LyricsService {
             Ok(l) => l,
             // Сеть недоступна — не запоминаем промах, попробуем позже.
             Err(e) => {
-                eprintln!("lyrics: {} — {e}", track.title);
+                eprintln!("lyrics: {} — {}", track.title, crate::source::error_chain(&e));
                 return Lyrics::NotFound;
             }
         };

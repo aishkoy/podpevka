@@ -61,8 +61,21 @@ pub enum SourceError {
 
 impl From<reqwest::Error> for SourceError {
     fn from(e: reqwest::Error) -> Self {
-        SourceError::Network(e.to_string())
+        SourceError::Network(error_chain(&e))
     }
+}
+
+/// Текст ошибки вместе со всеми причинами: у reqwest сама ошибка
+/// («error sending request») ничего не объясняет, суть — в причинах.
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        msg.push_str(" → ");
+        msg.push_str(&s.to_string());
+        source = s.source();
+    }
+    msg
 }
 
 #[async_trait]
