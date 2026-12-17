@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { approxPlainIndex, formatTime, lineFill, lineIndexAt, positionAt } from "./karaoke";
+import {
+  approxPlainIndex,
+  formatTime,
+  lineFill,
+  lineIndexAt,
+  positionAt,
+  reconcile,
+  tokenFill,
+  tokenize,
+} from "./karaoke";
 import type { Playback } from "./types";
 
 const lines = [
@@ -56,5 +65,36 @@ describe("разное", () => {
   it("форматирует время", () => {
     expect(formatTime(102_400)).toBe("1:42");
     expect(formatTime(5_000)).toBe("0:05");
+  });
+});
+
+describe("reconcile", () => {
+  it("мелкое расхождение исправляет постепенно", () => {
+    const prev = pb({ progress_ms: 10_000, sampled_at_ms: 1_000_000 });
+    const next = pb({ progress_ms: 11_400, sampled_at_ms: 1_001_000 }); // +400 мс к нашему счёту
+    const r = reconcile(prev, next, 1_001_000)!;
+    expect(positionAt(r, 1_001_000)).toBeCloseTo(11_000 + 400 * 0.3);
+  });
+  it("перемотку и новую песню применяет сразу", () => {
+    const prev = pb({ progress_ms: 10_000, sampled_at_ms: 1_000_000 });
+    const seek = pb({ progress_ms: 60_000, sampled_at_ms: 1_001_000 });
+    expect(reconcile(prev, seek, 1_001_000)).toBe(seek);
+    const other = pb({ track: { ...prev.track!, id: "другая" }, sampled_at_ms: 1_001_000 });
+    expect(reconcile(prev, other, 1_001_000)).toBe(other);
+  });
+});
+
+describe("слова", () => {
+  it("делит строку на слова и пробелы", () => {
+    const t = tokenize("Ловить воздух  губами");
+    expect(t.map((x) => x.text)).toEqual(["Ловить", " ", "воздух", "  ", "губами"]);
+    expect(t[2].start).toBe(7);
+  });
+  it("закрашивает слова по порядку, через перенос строки", () => {
+    const line = "раз два";
+    const [first, , second] = tokenize(line);
+    expect(tokenFill(first, 0.5, line.length)).toBe(1);
+    expect(tokenFill(second, 0.5, line.length)).toBe(0);
+    expect(tokenFill(second, 1, line.length)).toBe(1);
   });
 });

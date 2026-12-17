@@ -56,3 +56,55 @@ export function formatTime(ms: number): string {
   const s = total % 60;
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
+
+/** Больше этого расхождения — перемотка или новая песня: переходим сразу. */
+const SNAP_MS = 1500;
+/** Какую долю мелкого расхождения исправляем за один ответ источника. */
+const BLEND = 0.3;
+
+/**
+ * Новый ответ источника. Мелкое расхождение с нашим счётом (сеть, задержка
+ * телефона) поправляем постепенно, чтобы текст не дёргался; большое — сразу.
+ */
+export function reconcile(prev: Playback | null, next: Playback | null, nowMs: number): Playback | null {
+  if (!next || !prev || !next.is_playing || !prev.is_playing) return next;
+  if (prev.track?.id !== next.track?.id) return next;
+  const predicted = positionAt(prev, nowMs);
+  const measured = positionAt(next, nowMs);
+  const diff = measured - predicted;
+  if (Math.abs(diff) > SNAP_MS) return next;
+  return { ...next, progress_ms: predicted + diff * BLEND, sampled_at_ms: nowMs };
+}
+
+export interface Token {
+  text: string;
+  /** Позиция первого символа в строке. */
+  start: number;
+  space: boolean;
+}
+
+/** Строка → слова и пробелы между ними, чтобы закрашивать каждое слово отдельно. */
+export function tokenize(line: string): Token[] {
+  const out: Token[] = [];
+  let pos = 0;
+  for (const part of line.split(/(\s+)/)) {
+    if (!part) continue;
+    out.push({ text: part, start: pos, space: /^\s+$/.test(part) });
+    pos += part.length;
+  }
+  return out;
+}
+
+/** Насколько закрашено слово (0..1), если вся строка закрашена на `fill`. */
+export function tokenFill(token: Token, fill: number, lineLength: number): number {
+  if (lineLength === 0) return 0;
+  const filledChars = fill * lineLength;
+  return Math.min(1, Math.max(0, (filledChars - token.start) / token.text.length));
+}
+
+/** Длинные строки чуть мельче, чтобы реже переносились. */
+export function currentFontSize(length: number): number {
+  if (length <= 26) return 42;
+  if (length <= 38) return 36;
+  return 30;
+}

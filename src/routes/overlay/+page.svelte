@@ -3,7 +3,17 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { approxPlainIndex, formatTime, lineFill, lineIndexAt, positionAt } from "$lib/karaoke";
+  import {
+    approxPlainIndex,
+    currentFontSize,
+    formatTime,
+    lineFill,
+    lineIndexAt,
+    positionAt,
+    reconcile,
+    tokenFill,
+    tokenize,
+  } from "$lib/karaoke";
   import type { LyricsEvent, Playback, PlayerCommand } from "$lib/types";
 
   let playback = $state<Playback | null>(null);
@@ -21,14 +31,15 @@
 
   // Три строки на экране: предыдущая, текущая (закрашивается), следующая.
   const view = $derived.by(() => {
-    if (!track) return { prev: "", current: "Ничего не играет", next: "", fill: 0, karaoke: false };
-    if (!lyrics) return { prev: "", current: track.title, next: "Загружаю текст…", fill: 0, karaoke: false };
+    if (!track) return { key: "none", prev: "", current: "Ничего не играет", next: "", fill: 0, karaoke: false };
+    if (!lyrics) return { key: "loading", prev: "", current: track.title, next: "Загружаю текст…", fill: 0, karaoke: false };
     switch (lyrics.kind) {
       case "synced": {
         const ls = lyrics.lines;
         const i = lineIndexAt(ls, lyricPos);
         const text = (k: number) => (k >= 0 && k < ls.length ? ls[k].text || "• • •" : "");
         return {
+          key: `${track.id}:${i}`,
           prev: text(i - 1),
           current: i < 0 ? "• • •" : text(i),
           next: text(i + 1),
@@ -39,14 +50,18 @@
       case "plain": {
         const ls = lyrics.lines.filter((l) => l !== "");
         const i = approxPlainIndex(ls.length, position, duration);
-        return { prev: ls[i - 1] ?? "", current: ls[i] ?? "", next: ls[i + 1] ?? "", fill: 0, karaoke: false };
+        return { key: `${track.id}:${i}`, prev: ls[i - 1] ?? "", current: ls[i] ?? "", next: ls[i + 1] ?? "", fill: 0, karaoke: false };
       }
       case "instrumental":
-        return { prev: "", current: "Инструментал", next: track.title, fill: 0, karaoke: false };
+        return { key: "instrumental", prev: "", current: "Инструментал", next: track.title, fill: 0, karaoke: false };
       default:
-        return { prev: track.title, current: "Текст не найден", next: track.artists.join(", "), fill: 0, karaoke: false };
+        return { key: "missing", prev: track.title, current: "Текст не найден", next: track.artists.join(", "), fill: 0, karaoke: false };
     }
   });
+
+  // Слова текущей строки пересчитываются только при смене строки, не каждый кадр.
+  const tokens = $derived(tokenize(view.current));
+  const fontSize = $derived(currentFontSize(view.current.length));
 
   async function control(command: PlayerCommand) {
     error = "";
@@ -79,7 +94,7 @@
     frame = requestAnimationFrame(tick);
 
     const unlisten = Promise.all([
-      listen<Playback | null>("playback", (e) => (playback = e.payload)),
+      listen<Playback | null>("playback", (e) => (playback = reconcile(playback, e.payload, Date.now()))),
       listen<LyricsEvent>("lyrics", (e) => {
         lyricsEvent = e.payload;
         offset = e.payload.offset_ms;
@@ -132,13 +147,27 @@
   {/if}
 
   <div class="lyrics">
-    <p class="line side">{view.prev}</p>
-    {#key view.current}
-      <p class="line current" class:karaoke={view.karaoke} style:--fill={`${(view.fill * 100).toFixed(2)}%`}>
-        {view.current}
-      </p>
+    <!-- При смене строки блок плавно уезжает вверх: прошлая строка уменьшается,
+         новая вырастает из маленькой, следующая проявляется. -->
+    {#key view.key}
+      <div class="stack">
+        <p class="line side prev">{view.prev}</p>
+        <p class="line current" style:font-size={`${fontSize}px`}>
+          {#if view.karaoke}
+            {#each tokens as token, k (k)}
+              {#if token.space}{token.text}{:else}<span
+                  class="word"
+                  style:--fill={`${(tokenFill(token, view.fill, view.current.length) * 100).toFixed(1)}%`}
+                  >{token.text}</span
+                >{/if}
+            {/each}
+          {:else}
+            {view.current}
+          {/if}
+        </p>
+        <p class="line side next">{view.next}</p>
+      </div>
     {/key}
-    <p class="line side">{view.next}</p>
   </div>
 
   {#if interactive}
@@ -201,12 +230,15 @@
     background: rgba(12, 12, 20, 0.18);
   }
   .lyrics {
+    width: 100%;
+    text-align: center;
+  }
+  .stack {
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 10px;
-    width: 100%;
-    text-align: center;
+    animation: rise 420ms cubic-bezier(0.2, 0.7, 0.2, 1);
   }
   .line {
     margin: 0;
@@ -220,25 +252,47 @@
     color: rgba(255, 255, 255, 0.55);
   }
   .current {
-    font-size: 42px;
     font-weight: 700;
     letter-spacing: -0.3px;
+    line-height: 1.2;
     color: #fff;
-    animation: appear 220ms ease-out;
+    animation: grow 420ms cubic-bezier(0.2, 0.7, 0.2, 1);
+    /* У слов с background-clip text-shadow ложится поверх букв — тень даёт filter. */
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.9));
   }
-  /* Караоке: левая часть строки — акцентом, правая — полупрозрачная.
-     Тень рисуем отдельно (drop-shadow), т.к. с background-clip text-shadow ложится поверх. */
-  .current.karaoke {
+  .current:has(.word) {
+    text-shadow: none;
+  }
+  /* Караоке по словам: так закрашивание идёт по тексту, как его читают,
+     даже если строка перенеслась на две. */
+  .word {
+    display: inline-block;
     color: transparent;
     background: linear-gradient(90deg, var(--accent) var(--fill), rgba(255, 255, 255, 0.6) var(--fill));
     -webkit-background-clip: text;
     background-clip: text;
-    text-shadow: none;
-    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.9));
   }
-  @keyframes appear {
-    from { opacity: 0; transform: translateY(6px); }
-    to { opacity: 1; transform: none; }
+  .prev {
+    animation: shrink 420ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+  .next {
+    animation: fade-in 420ms ease-out;
+  }
+  @keyframes rise {
+    from { transform: translateY(34px); }
+    to { transform: none; }
+  }
+  @keyframes grow {
+    from { transform: scale(0.6); opacity: 0.6; }
+    to { transform: none; opacity: 1; }
+  }
+  @keyframes shrink {
+    from { transform: scale(1.6); color: rgba(255, 255, 255, 0.9); }
+    to { transform: none; }
+  }
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
   .progress {
     display: flex;

@@ -218,8 +218,11 @@ impl MusicSource for Spotify {
     }
 
     async fn playback(&self) -> Result<Option<Playback>, SourceError> {
+        let started = now_ms();
         let resp = self.request(Method::GET, "/me/player?additional_types=track").await?;
-        let sampled_at_ms = now_ms();
+        // Spotify считает позицию примерно посередине пути запроса. Если взять
+        // момент получения ответа, текст отстаёт на половину времени запроса.
+        let sampled_at_ms = started + now_ms().saturating_sub(started) / 2;
         if resp.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
