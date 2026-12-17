@@ -248,11 +248,15 @@ impl MusicSource for Spotify {
     }
 
     async fn recent(&self) -> Result<Vec<TrackInfo>, SourceError> {
-        let resp = self.request(Method::GET, "/me/player/recently-played?limit=10").await?;
-        let r: RecentResponse = resp.json().await?;
+        let resp = self.request(Method::GET, "/me/player/recently-played?limit=20").await?;
+        let body = resp.text().await?;
+        let r: RecentResponse = serde_json::from_str(&body)
+            .map_err(|e| SourceError::Other(format!("непонятный ответ Spotify о недавних треках: {e}")))?;
         let mut out: Vec<TrackInfo> = Vec::new();
+        // Подкасты и удалённые треки приходят без track — их пропускаем.
         for item in r.items {
-            let t: TrackInfo = item.track.into();
+            let Some(track) = item.track else { continue };
+            let t: TrackInfo = track.into();
             if !out.iter().any(|x| x.id == t.id) {
                 out.push(t);
             }
@@ -387,12 +391,13 @@ struct QueueResponse {
 
 #[derive(Deserialize)]
 struct RecentResponse {
+    #[serde(default)]
     items: Vec<RecentItem>,
 }
 
 #[derive(Deserialize)]
 struct RecentItem {
-    track: ApiTrack,
+    track: Option<ApiTrack>,
 }
 
 impl From<ApiTrack> for TrackInfo {
@@ -434,5 +439,18 @@ mod tests {
         assert_eq!(track.artists, vec!["А", "Б"]);
         assert_eq!(track.image_url.as_deref(), Some("small"));
         assert_eq!(state.device.unwrap().r#type, "Smartphone");
+    }
+
+    #[test]
+    fn parses_recently_played_with_missing_tracks() {
+        let json = r#"{"items": [
+            {"track": {"id": "a", "name": "Песня", "duration_ms": 1000, "artists": [], "album": {"name": "А", "images": []}}},
+            {"track": null}
+        ]}"#;
+        let r: RecentResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(r.items.len(), 2);
+        assert!(r.items[1].track.is_none());
+        let empty: RecentResponse = serde_json::from_str("{}").unwrap();
+        assert!(empty.items.is_empty());
     }
 }

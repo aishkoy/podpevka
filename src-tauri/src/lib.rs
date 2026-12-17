@@ -82,6 +82,9 @@ struct LibraryItem {
 struct Library {
     queue: Vec<LibraryItem>,
     recent: Vec<LibraryItem>,
+    /// Почему не загрузился список — чтобы не показывать молча пустоту.
+    queue_error: Option<String>,
+    recent_error: Option<String>,
 }
 
 fn lyrics_kind(l: &Lyrics) -> &'static str {
@@ -155,11 +158,22 @@ async fn lyrics_for(state: State<'_>, track: TrackInfo) -> Result<LyricsEvent, S
 async fn library(state: State<'_>) -> Result<Library, String> {
     let source = state.source();
     let (queue, recent) = tokio::join!(source.queue(), source.recent());
-    let mut out = Library { queue: vec![], recent: vec![] };
-    for (tracks, dest) in [(queue, &mut out.queue), (recent, &mut out.recent)] {
-        for track in tracks.unwrap_or_default().into_iter().take(10) {
-            let lyrics = state.lyrics.cached(&track.id).await.map(|l| lyrics_kind(&l));
-            dest.push(LibraryItem { track, lyrics });
+    let mut out = Library { queue: vec![], recent: vec![], queue_error: None, recent_error: None };
+    for (tracks, dest, err) in [
+        (queue, &mut out.queue, &mut out.queue_error),
+        (recent, &mut out.recent, &mut out.recent_error),
+    ] {
+        match tracks {
+            Ok(tracks) => {
+                for track in tracks.into_iter().take(10) {
+                    let lyrics = state.lyrics.cached(&track.id).await.map(|l| lyrics_kind(&l));
+                    dest.push(LibraryItem { track, lyrics });
+                }
+            }
+            Err(e) => {
+                eprintln!("library: {e}");
+                *err = Some(e.to_string());
+            }
         }
     }
     Ok(out)

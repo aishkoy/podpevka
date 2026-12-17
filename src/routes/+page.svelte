@@ -9,6 +9,8 @@
   let playback = $state<Playback | null>(null);
   let queue = $state<LibraryItem[]>([]);
   let recent = $state<LibraryItem[]>([]);
+  let queueError = $state("");
+  let recentError = $state("");
   let clientId = $state("");
   let busy = $state(false);
   let error = $state("");
@@ -41,9 +43,16 @@
   async function refreshLibrary() {
     if (!status?.authorized) return;
     try {
-      const lib = await invoke<{ queue: LibraryItem[]; recent: LibraryItem[] }>("library");
+      const lib = await invoke<{
+        queue: LibraryItem[];
+        recent: LibraryItem[];
+        queue_error: string | null;
+        recent_error: string | null;
+      }>("library");
       queue = lib.queue;
       recent = lib.recent;
+      queueError = lib.queue_error ?? "";
+      recentError = lib.recent_error ?? "";
     } catch (e) {
       error = String(e);
     }
@@ -244,15 +253,19 @@
       <div class="lists">
         <section aria-label="Очередь">
           <h2>Дальше в очереди</h2>
-          {#if queue.length}
+          {#if queueError}
+            <p class="sub">Не удалось загрузить: {queueError}</p>
+          {:else if queue.length}
             <ul>{#each queue as item, i (item.track.id + i)}{@render queueRow(item, i)}{/each}</ul>
           {:else}
             <p class="sub">Очередь пуста</p>
           {/if}
         </section>
         <section aria-label="Недавние">
-          <h2>Недавно слушала</h2>
-          {#if recent.length}
+          <h2>Недавно прослушанное</h2>
+          {#if recentError}
+            <p class="sub">Не удалось загрузить: {recentError}</p>
+          {:else if recent.length}
             <ul>{#each recent as item, i (item.track.id)}{@render trackRow(item, i + 1)}{/each}</ul>
           {:else}
             <p class="sub">Пока пусто</p>
