@@ -43,6 +43,8 @@ pub enum PlayerCommand {
     Next,
     Previous,
     Seek { position_ms: u64 },
+    /// Перейти к треку из очереди: `steps` — его номер в очереди, начиная с 1.
+    SkipTo { steps: u32 },
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -67,6 +67,23 @@
   const logout = () => run(() => invoke("spotify_logout"));
   const showOverlay = () => run(() => invoke("show_overlay"));
 
+  /** Включить трек из очереди: index — его место в списке, с нуля. */
+  async function playFromQueue(index: number) {
+    if (busy) return;
+    busy = true;
+    error = "";
+    try {
+      await invoke("player_control", { command: { type: "skip_to", steps: index + 1 } });
+      // Пропущенные треки Spotify из очереди убирает — покажем это сразу.
+      queue = queue.slice(index + 1);
+      setTimeout(refreshLibrary, 1500);
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
   onMount(() => {
     refreshStatus().then(refreshLibrary);
     let lastTrack: string | undefined;
@@ -98,18 +115,35 @@
   });
 </script>
 
+{#snippet rowContent(item: LibraryItem, n: number)}
+  <span class="num">{n}</span>
+  <div class="meta">
+    <span class="title">{item.track.title}</span>
+    <span class="sub">{item.track.artists.join(", ")}</span>
+  </div>
+  {#if item.lyrics}
+    <span class="badge {badges[item.lyrics].cls}">{badges[item.lyrics].label}</span>
+  {:else}
+    <span class="badge none">ещё не загружен</span>
+  {/if}
+{/snippet}
+
 {#snippet trackRow(item: LibraryItem, n: number)}
-  <li class="row">
-    <span class="num">{n}</span>
-    <div class="meta">
-      <span class="title">{item.track.title}</span>
-      <span class="sub">{item.track.artists.join(", ")}</span>
-    </div>
-    {#if item.lyrics}
-      <span class="badge {badges[item.lyrics].cls}">{badges[item.lyrics].label}</span>
-    {:else}
-      <span class="badge none">ещё не загружен</span>
-    {/if}
+  <li class="row">{@render rowContent(item, n)}</li>
+{/snippet}
+
+{#snippet queueRow(item: LibraryItem, index: number)}
+  <li>
+    <button
+      class="row playable"
+      onclick={() => playFromQueue(index)}
+      disabled={busy}
+      title="Включить этот трек"
+      aria-label={`Включить «${item.track.title}»`}
+    >
+      {@render rowContent(item, index + 1)}
+      <svg class="play-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"></path></svg>
+    </button>
   </li>
 {/snippet}
 
@@ -211,7 +245,7 @@
         <section aria-label="Очередь">
           <h2>Дальше в очереди</h2>
           {#if queue.length}
-            <ul>{#each queue as item, i (item.track.id + i)}{@render trackRow(item, i + 1)}{/each}</ul>
+            <ul>{#each queue as item, i (item.track.id + i)}{@render queueRow(item, i)}{/each}</ul>
           {:else}
             <p class="sub">Очередь пуста</p>
           {/if}
@@ -309,6 +343,18 @@
   h2 { margin: 0 0 10px; font-size: 16px; }
   ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
   .row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--panel); }
+  .row.playable {
+    width: 100%;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .row.playable:hover:not(:disabled), .row.playable:focus-visible { background: var(--panel-2); }
+  .row.playable:disabled { cursor: default; opacity: 0.7; }
+  .play-icon { flex-shrink: 0; color: var(--accent); opacity: 0; }
+  .row.playable:hover:not(:disabled) .play-icon, .row.playable:focus-visible .play-icon { opacity: 1; }
   .num { width: 18px; font-size: 13px; color: #6b6f82; }
   .row .meta { flex-grow: 1; }
   .title { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

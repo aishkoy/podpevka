@@ -54,4 +54,5 @@ export type PlayerCommand =
   | { type: "pause" }
   | { type: "next" }
   | { type: "previous" }
-  | { type: "seek"; position_ms: number };
+  | { type: "seek"; position_ms: number }
+  | { type: "skip_to"; steps: number };
