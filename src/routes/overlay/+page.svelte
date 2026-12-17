@@ -88,14 +88,16 @@
     ]);
 
     // Окно могло открыться посреди песни: берём то, что уже известно.
-    invoke<Playback | null>("current_playback").then(async (pb) => {
-      playback = pb;
-      if (pb?.track) {
-        const ev = await invoke<LyricsEvent>("lyrics_for", { track: pb.track });
-        lyricsEvent = ev;
-        offset = ev.offset_ms;
-      }
-    });
+    invoke<Playback | null>("current_playback")
+      .then(async (pb) => {
+        playback = pb;
+        if (pb?.track) {
+          const ev = await invoke<LyricsEvent>("lyrics_for", { track: pb.track });
+          lyricsEvent = ev;
+          offset = ev.offset_ms;
+        }
+      })
+      .catch((e) => (error = String(e)));
 
     return () => {
       cancelAnimationFrame(frame);

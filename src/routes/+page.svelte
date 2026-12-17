@@ -24,9 +24,18 @@
     not_found: { label: "нет текста", cls: "none" },
   };
 
-  async function refreshStatus() {
-    status = await invoke<Status>("get_status");
-    clientId = status.client_id ?? "";
+  async function refreshStatus(attempt = 0): Promise<void> {
+    try {
+      status = await invoke<Status>("get_status");
+      clientId = status.client_id ?? "";
+      if (error.startsWith("Не удалось связаться")) error = "";
+    } catch (e) {
+      if (attempt < 20) {
+        await new Promise((r) => setTimeout(r, 300));
+        return refreshStatus(attempt + 1);
+      }
+      error = `Не удалось связаться с приложением: ${e}`;
+    }
   }
 
   async function refreshLibrary() {
@@ -61,10 +70,12 @@
   onMount(() => {
     refreshStatus().then(refreshLibrary);
     let lastTrack: string | undefined;
-    invoke<Playback | null>("current_playback").then((pb) => {
-      playback = pb;
-      lastTrack = pb?.track?.id;
-    });
+    invoke<Playback | null>("current_playback")
+      .then((pb) => {
+        playback = pb;
+        lastTrack = pb?.track?.id;
+      })
+      .catch(() => {});
     const unlisten = Promise.all([
       listen<Playback | null>("playback", (e) => {
         playback = e.payload;
@@ -171,7 +182,9 @@
           <button class="link" onclick={() => (status = status && { ...status, client_id: null })}>Изменить Client ID</button>
         </div>
       </section>
-    {:else if status}
+    {:else if !status}
+      <p class="sub">Загрузка…</p>
+    {:else}
       <section class="card now" aria-label="Сейчас играет">
         {#if track?.image_url}
           <img class="cover" src={track.image_url} alt="" />

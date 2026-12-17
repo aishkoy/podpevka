@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tokio::sync::Mutex;
 
@@ -369,6 +369,12 @@ pub fn run() {
             }
 
             tauri::async_runtime::spawn(poll_loop(app.handle().clone(), state));
+
+            // Окна создаём только теперь, когда состояние готово: иначе первые
+            // запросы интерфейса приходят раньше и падают («state not managed»).
+            for config in app.config().app.windows.clone() {
+                WebviewWindowBuilder::from_config(app.handle(), &config)?.build()?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

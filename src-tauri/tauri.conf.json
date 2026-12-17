@@ -18,7 +18,8 @@
         "width": 1040,
         "height": 700,
         "minWidth": 760,
-        "minHeight": 520
+        "minHeight": 520,
+        "create": false
       },
       {
         "label": "overlay",
@@ -33,7 +34,8 @@
         "resizable": true,
         "shadow": false,
         "visible": false,
-        "focus": false
+        "focus": false,
+        "create": false
       }
     ],
     "security": {
