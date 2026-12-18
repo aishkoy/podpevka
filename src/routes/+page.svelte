@@ -14,6 +14,7 @@
   let recentError = $state("");
   let appearance = $state<Appearance | null>(null);
   let updateState = $state<UpdateState>({ kind: "none" });
+  let syncError = $state<string | null>(null);
 
   async function checkUpdates() {
     if (updateState.kind === "downloading") return;
@@ -147,6 +148,7 @@
   onMount(() => {
     refreshStatus().then(() => refreshLibrary());
     checkUpdates();
+    invoke<string | null>("get_sync_error").then((e) => (syncError = e)).catch(() => {});
     // Приложение может висеть открытым днями — заглядываем раз в 6 часов.
     const updateTimer = setInterval(checkUpdates, 6 * 60 * 60 * 1000);
     invoke<Appearance>("get_appearance").then((a) => (appearance = a)).catch(() => {});
@@ -158,6 +160,7 @@
       })
       .catch(() => {});
     const unlisten = Promise.all([
+      listen<string | null>("sync_error", (e) => (syncError = e.payload)),
       listen<Playback | null>("playback", (e) => {
         playback = e.payload;
         const id = e.payload?.track?.id;
@@ -304,6 +307,9 @@
       </div>
     {:else if updateState.kind === "error"}
       <p class="error" role="alert">Не получилось обновиться: {updateState.message}</p>
+    {/if}
+    {#if syncError && status?.authorized}
+      <p class="error" role="alert">{syncError}</p>
     {/if}
     {#if error}
       <p class="error" role="alert">{error}</p>

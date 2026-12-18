@@ -84,6 +84,8 @@ struct AppState {
     interactive: AtomicBool,
     queue: ListCache,
     recent: ListCache,
+    /// Почему не удаётся узнать, что играет. None — всё в порядке.
+    sync_error: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -358,7 +360,20 @@ async fn poll_loop(app: AppHandle, state: Arc<AppState>) {
 
         let source = state.source();
         let mut delay = POLL_PLAYING;
-        match source.playback().await {
+        let result = source.playback().await;
+        let problem = match &result {
+            Ok(_) => None,
+            Err(source::SourceError::RateLimited(secs)) => Some(format!(
+                "Spotify временно ограничил запросы этого приложения. Синхронизация продолжится через {}",
+                listcache::human_wait(Duration::from_secs(*secs))
+            )),
+            Err(source::SourceError::NotAuthorized) => {
+                Some("Spotify не принял вход — выйди из Spotify в меню и войди заново".into())
+            }
+            Err(e) => Some(format!("Не получается связаться со Spotify: {e}")),
+        };
+        set_sync_error(&app, &state, problem).await;
+        match result {
             Ok(pb) => {
                 delay = match &pb {
                     Some(p) if p.is_playing => POLL_PLAYING,
@@ -386,6 +401,22 @@ async fn poll_loop(app: AppHandle, state: Arc<AppState>) {
         }
         tokio::time::sleep(delay).await;
     }
+}
+
+async fn set_sync_error(app: &AppHandle, state: &AppState, problem: Option<String>) {
+    let mut current = state.sync_error.lock().await;
+    if *current != problem {
+        if let Some(p) = &problem {
+            eprintln!("синхронизация: {p}");
+        }
+        *current = problem.clone();
+        let _ = app.emit("sync_error", problem);
+    }
+}
+
+#[tauri::command]
+async fn get_sync_error(state: State<'_>) -> Result<Option<String>, String> {
+    Ok(state.sync_error.lock().await.clone())
 }
 
 async fn load_lyrics(app: AppHandle, state: Arc<AppState>, track: TrackInfo) {
@@ -484,6 +515,7 @@ pub fn run() {
                 interactive: AtomicBool::new(false),
                 queue: ListCache::new(QUEUE_TTL),
                 recent: ListCache::new(RECENT_TTL),
+                sync_error: Mutex::new(None),
             });
             app.manage(state.clone());
 
@@ -519,6 +551,7 @@ pub fn run() {
             hide_overlay,
             open_menu,
             set_interactive,
+            get_sync_error,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
