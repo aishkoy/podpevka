@@ -23,7 +23,11 @@ use source::{MusicSource, Playback, PlayerCommand, TrackInfo};
 const PREFETCH_AHEAD: usize = 3;
 /// Как часто спрашивать Spotify, что играет: пока музыка идёт — часто, ради
 /// синхронизации; на паузе и без плеера — реже, чтобы не тратить лимит запросов.
-const POLL_PLAYING: Duration = Duration::from_millis(1000);
+///
+/// Между опросами текст движется по часам компьютера, так что редкий опрос
+/// не делает караоке дёрганым — только перемотка на телефоне догоняется
+/// с задержкой до POLL_PLAYING.
+const POLL_PLAYING: Duration = Duration::from_secs(5);
 const POLL_PAUSED: Duration = Duration::from_secs(3);
 const POLL_IDLE: Duration = Duration::from_secs(6);
 /// Сколько живут списки, если трек не меняется: очередь можно поправить
@@ -86,6 +90,8 @@ struct AppState {
     recent: ListCache,
     /// Почему не удаётся узнать, что играет. None — всё в порядке.
     sync_error: Mutex<Option<String>>,
+    /// Разбудить опрос раньше срока: после кнопок в приложении.
+    poll_now: tokio::sync::Notify,
 }
 
 impl AppState {
@@ -237,7 +243,14 @@ async fn library(state: State<'_>, force: Option<bool>) -> Result<Library, Strin
 
 #[tauri::command]
 async fn player_control(state: State<'_>, command: PlayerCommand) -> Result<(), String> {
-    state.source().control(command).await.map_err(|e| e.to_string())
+    state.source().control(command).await.map_err(|e| e.to_string())?;
+    // Spotify применяет команду не мгновенно — спросим его чуть позже.
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        state.poll_now.notify_one();
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -375,11 +388,7 @@ async fn poll_loop(app: AppHandle, state: Arc<AppState>) {
         set_sync_error(&app, &state, problem).await;
         match result {
             Ok(pb) => {
-                delay = match &pb {
-                    Some(p) if p.is_playing => POLL_PLAYING,
-                    Some(_) => POLL_PAUSED,
-                    None => POLL_IDLE,
-                };
+                delay = next_poll_delay(pb.as_ref());
                 *state.last_playback.lock().await = pb.clone();
                 let _ = app.emit("playback", &pb);
 
@@ -399,7 +408,28 @@ async fn poll_loop(app: AppHandle, state: Arc<AppState>) {
                 delay = Duration::from_secs(3);
             }
         }
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = state.poll_now.notified() => {}
+        }
+    }
+}
+
+/// Когда снова спросить Spotify: пока играет — раз в POLL_PLAYING, но если
+/// песня кончится раньше, то сразу после её конца, чтобы следующий трек и его
+/// текст подхватились без паузы.
+fn next_poll_delay(pb: Option<&Playback>) -> Duration {
+    match pb {
+        Some(p) if p.is_playing => {
+            let left = p
+                .track
+                .as_ref()
+                .map(|t| t.duration_ms.saturating_sub(p.progress_ms))
+                .unwrap_or(u64::MAX);
+            POLL_PLAYING.min(Duration::from_millis(left.saturating_add(400))).max(Duration::from_millis(500))
+        }
+        Some(_) => POLL_PAUSED,
+        None => POLL_IDLE,
     }
 }
 
@@ -447,6 +477,33 @@ mod tests {
         assert!(fixed.mini);
         let good = Appearance { accent: "#7cf2c4".into(), backdrop: "panel".into(), mini: false };
         assert_eq!(good.clone().sanitized(), good);
+    }
+
+    #[test]
+    fn polls_rarely_but_catches_track_end() {
+        use super::{next_poll_delay, Playback};
+        use crate::source::TrackInfo;
+        use std::time::Duration;
+        let pb = |progress_ms, is_playing| Playback {
+            source: "spotify",
+            track: Some(TrackInfo {
+                id: "t".into(),
+                title: "t".into(),
+                artists: vec![],
+                album: String::new(),
+                duration_ms: 200_000,
+                image_url: None,
+            }),
+            progress_ms,
+            is_playing,
+            device: None,
+            sampled_at_ms: 0,
+        };
+        assert_eq!(next_poll_delay(Some(&pb(10_000, true))), Duration::from_secs(5));
+        assert_eq!(next_poll_delay(Some(&pb(198_000, true))), Duration::from_millis(2_400));
+        assert_eq!(next_poll_delay(Some(&pb(200_000, true))), Duration::from_millis(500));
+        assert_eq!(next_poll_delay(Some(&pb(10_000, false))), Duration::from_secs(3));
+        assert_eq!(next_poll_delay(None), Duration::from_secs(6));
     }
 
     #[test]
@@ -516,6 +573,7 @@ pub fn run() {
                 queue: ListCache::new(QUEUE_TTL),
                 recent: ListCache::new(RECENT_TTL),
                 sync_error: Mutex::new(None),
+                poll_now: tokio::sync::Notify::new(),
             });
             app.manage(state.clone());
 
