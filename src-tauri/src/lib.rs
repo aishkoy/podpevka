@@ -1,3 +1,4 @@
+mod applog;
 mod listcache;
 mod lrc;
 mod lyrics;
@@ -59,7 +60,11 @@ struct Appearance {
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { accent: "#B9A6FF".into(), backdrop: "shadow".into(), mini: false }
+        Self {
+            accent: "#B9A6FF".into(),
+            backdrop: "shadow".into(),
+            mini: false,
+        }
     }
 }
 
@@ -100,20 +105,37 @@ impl AppState {
     }
 
     async fn current_track_id(&self) -> Option<String> {
-        self.last_playback.lock().await.as_ref().and_then(|p| p.track.as_ref()).map(|t| t.id.clone())
+        self.last_playback
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|p| p.track.as_ref())
+            .map(|t| t.id.clone())
     }
 
     /// Очередь из кэша: её же берёт и подгрузка текстов, и меню.
     async fn queue(&self, force: bool) -> (Vec<TrackInfo>, Option<String>) {
         let track = self.current_track_id().await;
         let source = self.source();
-        self.queue.get(track.as_deref(), force, || async move { source.queue().await }).await
+        self.queue
+            .get(
+                track.as_deref(),
+                force,
+                || async move { source.queue().await },
+            )
+            .await
     }
 
     async fn recent(&self, force: bool) -> (Vec<TrackInfo>, Option<String>) {
         let track = self.current_track_id().await;
         let source = self.source();
-        self.recent.get(track.as_deref(), force, || async move { source.recent().await }).await
+        self.recent
+            .get(
+                track.as_deref(),
+                force,
+                || async move { source.recent().await },
+            )
+            .await
     }
 
     async fn save_settings(&self) {
@@ -197,7 +219,7 @@ async fn spotify_login(app: AppHandle, state: State<'_>) -> Result<(), String> {
         .login(|url| {
             use tauri_plugin_opener::OpenerExt;
             if let Err(e) = app.opener().open_url(url, None::<&str>) {
-                eprintln!("не удалось открыть браузер: {e}");
+                crate::applog::log!("не удалось открыть браузер: {e}");
             }
         })
         .await
@@ -223,18 +245,39 @@ async fn current_playback(state: State<'_>) -> Result<Option<Playback>, String> 
 #[tauri::command]
 async fn lyrics_for(state: State<'_>, track: TrackInfo) -> Result<LyricsEvent, String> {
     let lyrics = state.lyrics.get(&track).await;
-    let offset_ms = state.settings.lock().await.offsets.get(&track.id).copied().unwrap_or(0);
-    Ok(LyricsEvent { track_id: track.id, lyrics, offset_ms })
+    let offset_ms = state
+        .settings
+        .lock()
+        .await
+        .offsets
+        .get(&track.id)
+        .copied()
+        .unwrap_or(0);
+    Ok(LyricsEvent {
+        track_id: track.id,
+        lyrics,
+        offset_ms,
+    })
 }
 
 #[tauri::command]
 async fn library(state: State<'_>, force: Option<bool>) -> Result<Library, String> {
     let force = force.unwrap_or(false);
-    let ((queue, queue_error), (recent, recent_error)) = tokio::join!(state.queue(force), state.recent(force));
-    let mut out = Library { queue: vec![], recent: vec![], queue_error, recent_error };
+    let ((queue, queue_error), (recent, recent_error)) =
+        tokio::join!(state.queue(force), state.recent(force));
+    let mut out = Library {
+        queue: vec![],
+        recent: vec![],
+        queue_error,
+        recent_error,
+    };
     for (tracks, dest) in [(queue, &mut out.queue), (recent, &mut out.recent)] {
         for track in tracks.into_iter().take(10) {
-            let lyrics = state.lyrics.cached(&track.id).await.map(|l| lyrics_kind(&l));
+            let lyrics = state
+                .lyrics
+                .cached(&track.id)
+                .await
+                .map(|l| lyrics_kind(&l));
             dest.push(LibraryItem { track, lyrics });
         }
     }
@@ -243,7 +286,11 @@ async fn library(state: State<'_>, force: Option<bool>) -> Result<Library, Strin
 
 #[tauri::command]
 async fn player_control(state: State<'_>, command: PlayerCommand) -> Result<(), String> {
-    state.source().control(command).await.map_err(|e| e.to_string())?;
+    state
+        .source()
+        .control(command)
+        .await
+        .map_err(|e| e.to_string())?;
     // Spotify применяет команду не мгновенно — спросим его чуть позже.
     let state = state.inner().clone();
     tauri::async_runtime::spawn(async move {
@@ -259,7 +306,11 @@ async fn get_appearance(state: State<'_>) -> Result<Appearance, String> {
 }
 
 #[tauri::command]
-async fn set_appearance(app: AppHandle, state: State<'_>, appearance: Appearance) -> Result<Appearance, String> {
+async fn set_appearance(
+    app: AppHandle,
+    state: State<'_>,
+    appearance: Appearance,
+) -> Result<Appearance, String> {
     let appearance = appearance.sanitized();
     state.settings.lock().await.appearance = appearance.clone();
     state.save_settings().await;
@@ -323,7 +374,8 @@ fn set_interactive(app: AppHandle, interactive: bool) {
 // ---------- Окно оверлея ----------
 
 fn overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
-    app.get_webview_window("overlay").ok_or_else(|| "нет окна оверлея".to_string())
+    app.get_webview_window("overlay")
+        .ok_or_else(|| "нет окна оверлея".to_string())
 }
 
 /// В обычном режиме окно «сквозное»: мышь кликает в окна под ним.
@@ -341,10 +393,15 @@ fn apply_interactive(app: &AppHandle, interactive: bool) {
 }
 
 fn place_bottom_center(window: &WebviewWindow) {
-    let Ok(Some(monitor)) = window.current_monitor().or_else(|_| window.primary_monitor()) else {
+    let Ok(Some(monitor)) = window
+        .current_monitor()
+        .or_else(|_| window.primary_monitor())
+    else {
         return;
     };
-    let Ok(size) = window.outer_size() else { return };
+    let Ok(size) = window.outer_size() else {
+        return;
+    };
     let area = monitor.work_area();
     let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
     let y = area.position.y + area.size.height as i32 - size.height as i32 - 40;
@@ -404,13 +461,63 @@ async fn poll_loop(app: AppHandle, state: Arc<AppState>) {
             Err(source::SourceError::RateLimited(secs)) => delay = Duration::from_secs(secs),
             Err(source::SourceError::NotAuthorized) => {}
             Err(e) => {
-                eprintln!("playback: {e}");
+                crate::applog::log!("playback: {e}");
                 delay = Duration::from_secs(3);
             }
         }
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = state.poll_now.notified() => {}
+        }
+    }
+}
+
+/// Горячие клавиши живут в главном потоке Windows. Если через час-другой
+/// они «пропадают», это либо занятый главный поток, либо Windows/другая
+/// программа сняла регистрацию. Раз в 2 минуты проверяем, что главный поток
+/// отвечает (и пишем в журнал, если нет), а раз в 10 минут заново
+/// регистрируем клавиши — это ничего не ломает, если с ними всё в порядке.
+async fn shortcut_watchdog(app: AppHandle, shortcuts: Vec<Shortcut>) {
+    let mut tick: u64 = 0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        tick += 1;
+
+        let started = std::time::Instant::now();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if app
+            .run_on_main_thread(move || {
+                let _ = tx.send(());
+            })
+            .is_err()
+        {
+            applog::log!("watchdog: главный поток недоступен");
+            continue;
+        }
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(_) if started.elapsed() > Duration::from_millis(500) => {
+                applog::log!(
+                    "watchdog: главный поток ответил через {} мс",
+                    started.elapsed().as_millis()
+                );
+            }
+            Ok(_) => {}
+            Err(_) => {
+                applog::log!(
+                    "watchdog: главный поток не отвечает больше 10 с — клавиши не будут работать"
+                );
+                continue;
+            }
+        }
+
+        if tick.is_multiple_of(5) {
+            let gs = app.global_shortcut();
+            for sc in &shortcuts {
+                let _ = gs.unregister(*sc);
+                if let Err(e) = gs.register(*sc) {
+                    applog::log!("watchdog: не удалось заново занять {sc}: {e}");
+                }
+            }
         }
     }
 }
@@ -426,7 +533,9 @@ fn next_poll_delay(pb: Option<&Playback>) -> Duration {
                 .as_ref()
                 .map(|t| t.duration_ms.saturating_sub(p.progress_ms))
                 .unwrap_or(u64::MAX);
-            POLL_PLAYING.min(Duration::from_millis(left.saturating_add(400))).max(Duration::from_millis(500))
+            POLL_PLAYING
+                .min(Duration::from_millis(left.saturating_add(400)))
+                .max(Duration::from_millis(500))
         }
         Some(_) => POLL_PAUSED,
         None => POLL_IDLE,
@@ -437,7 +546,7 @@ async fn set_sync_error(app: &AppHandle, state: &AppState, problem: Option<Strin
     let mut current = state.sync_error.lock().await;
     if *current != problem {
         if let Some(p) = &problem {
-            eprintln!("синхронизация: {p}");
+            crate::applog::log!("синхронизация: {p}");
         }
         *current = problem.clone();
         let _ = app.emit("sync_error", problem);
@@ -451,13 +560,31 @@ async fn get_sync_error(state: State<'_>) -> Result<Option<String>, String> {
 
 async fn load_lyrics(app: AppHandle, state: Arc<AppState>, track: TrackInfo) {
     let lyrics = state.lyrics.get(&track).await;
-    let offset_ms = state.settings.lock().await.offsets.get(&track.id).copied().unwrap_or(0);
-    let _ = app.emit("lyrics", LyricsEvent { track_id: track.id.clone(), lyrics, offset_ms });
+    let offset_ms = state
+        .settings
+        .lock()
+        .await
+        .offsets
+        .get(&track.id)
+        .copied()
+        .unwrap_or(0);
+    let _ = app.emit(
+        "lyrics",
+        LyricsEvent {
+            track_id: track.id.clone(),
+            lyrics,
+            offset_ms,
+        },
+    );
 
     // Текущий трек готов — теперь тексты следующих песен, чтобы при
     // переключении не было паузы.
     let (queue, _) = state.queue(false).await;
-    for next in queue.into_iter().filter(|t| t.id != track.id).take(PREFETCH_AHEAD) {
+    for next in queue
+        .into_iter()
+        .filter(|t| t.id != track.id)
+        .take(PREFETCH_AHEAD)
+    {
         state.lyrics.get(&next).await;
     }
 }
@@ -470,18 +597,26 @@ mod tests {
 
     #[test]
     fn appearance_rejects_bad_values() {
-        let bad = Appearance { accent: "red; x".into(), backdrop: "neon".into(), mini: true };
+        let bad = Appearance {
+            accent: "red; x".into(),
+            backdrop: "neon".into(),
+            mini: true,
+        };
         let fixed = bad.sanitized();
         assert_eq!(fixed.accent, "#B9A6FF");
         assert_eq!(fixed.backdrop, "shadow");
         assert!(fixed.mini);
-        let good = Appearance { accent: "#7cf2c4".into(), backdrop: "panel".into(), mini: false };
+        let good = Appearance {
+            accent: "#7cf2c4".into(),
+            backdrop: "panel".into(),
+            mini: false,
+        };
         assert_eq!(good.clone().sanitized(), good);
     }
 
     #[test]
     fn polls_rarely_but_catches_track_end() {
-        use super::{next_poll_delay, Playback};
+        use super::{Playback, next_poll_delay};
         use crate::source::TrackInfo;
         use std::time::Duration;
         let pb = |progress_ms, is_playing| Playback {
@@ -499,10 +634,22 @@ mod tests {
             device: None,
             sampled_at_ms: 0,
         };
-        assert_eq!(next_poll_delay(Some(&pb(10_000, true))), Duration::from_secs(5));
-        assert_eq!(next_poll_delay(Some(&pb(198_000, true))), Duration::from_millis(2_400));
-        assert_eq!(next_poll_delay(Some(&pb(200_000, true))), Duration::from_millis(500));
-        assert_eq!(next_poll_delay(Some(&pb(10_000, false))), Duration::from_secs(3));
+        assert_eq!(
+            next_poll_delay(Some(&pb(10_000, true))),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_poll_delay(Some(&pb(198_000, true))),
+            Duration::from_millis(2_400)
+        );
+        assert_eq!(
+            next_poll_delay(Some(&pb(200_000, true))),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            next_poll_delay(Some(&pb(10_000, false))),
+            Duration::from_secs(3)
+        );
         assert_eq!(next_poll_delay(None), Duration::from_secs(6));
     }
 
@@ -529,8 +676,12 @@ pub fn run() {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
+                    crate::applog::log!("клавиша: {shortcut}");
                     if shortcut == &toggle_interactive {
-                        let on = app.state::<Arc<AppState>>().interactive.load(Ordering::Relaxed);
+                        let on = app
+                            .state::<Arc<AppState>>()
+                            .interactive
+                            .load(Ordering::Relaxed);
                         apply_interactive(app, !on);
                     } else if shortcut == &toggle_overlay {
                         if let Ok(w) = overlay_window(app) {
@@ -547,6 +698,9 @@ pub fn run() {
                 .build(),
         )
         .setup(move |app| {
+            if let Ok(dir) = app.path().app_log_dir() {
+                applog::init(&dir);
+            }
             let config_dir = app.path().app_config_dir()?;
             let cache_dir = app.path().app_cache_dir()?;
             let settings_path = config_dir.join("settings.json");
@@ -559,12 +713,20 @@ pub fn run() {
             }
 
             let http = reqwest::Client::builder()
-                .user_agent(concat!("Podpevka/", env!("CARGO_PKG_VERSION"), " (lyrics overlay)"))
+                .user_agent(concat!(
+                    "Podpevka/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (lyrics overlay)"
+                ))
                 .timeout(Duration::from_secs(10))
                 .build()?;
 
             let state = Arc::new(AppState {
-                spotify: Arc::new(Spotify::new(http.clone(), settings.spotify_client_id.clone(), config_dir)),
+                spotify: Arc::new(Spotify::new(
+                    http.clone(),
+                    settings.spotify_client_id.clone(),
+                    config_dir,
+                )),
                 lyrics: Arc::new(LyricsService::new(http, cache_dir)),
                 settings: Mutex::new(settings),
                 settings_path,
@@ -580,11 +742,15 @@ pub fn run() {
             // На Wayland глобальные клавиши могут быть недоступны — это не повод падать.
             for sc in [toggle_interactive, toggle_overlay, toggle_mini_key] {
                 if let Err(e) = app.global_shortcut().register(sc) {
-                    eprintln!("горячая клавиша не зарегистрирована: {e}");
+                    crate::applog::log!("горячая клавиша не зарегистрирована: {e}");
                 }
             }
 
             tauri::async_runtime::spawn(poll_loop(app.handle().clone(), state));
+            tauri::async_runtime::spawn(shortcut_watchdog(
+                app.handle().clone(),
+                vec![toggle_interactive, toggle_overlay, toggle_mini_key],
+            ));
 
             // Окна создаём только теперь, когда состояние готово: иначе первые
             // запросы интерфейса приходят раньше и падают («state not managed»).

@@ -36,7 +36,10 @@ impl Slot {
         if self.blocked_until.is_some_and(|until| now < until) {
             return false;
         }
-        if self.last_attempt.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
+        if self
+            .last_attempt
+            .is_some_and(|t| now.duration_since(t) < MIN_GAP)
+        {
             return false;
         }
         match &self.entry {
@@ -63,12 +66,20 @@ pub struct ListCache {
 
 impl ListCache {
     pub fn new(ttl: Duration) -> Self {
-        Self { ttl, slot: Mutex::new(Slot::default()) }
+        Self {
+            ttl,
+            slot: Mutex::new(Slot::default()),
+        }
     }
 
     /// Список из кэша или, если пора, свежий. Ошибка идёт рядом со списком:
     /// старые данные лучше пустоты.
-    pub async fn get<F, Fut>(&self, track: Option<&str>, force: bool, fetch: F) -> (Vec<TrackInfo>, Option<String>)
+    pub async fn get<F, Fut>(
+        &self,
+        track: Option<&str>,
+        force: bool,
+        fetch: F,
+    ) -> (Vec<TrackInfo>, Option<String>)
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<TrackInfo>, SourceError>>,
@@ -80,18 +91,26 @@ impl ListCache {
             slot.last_attempt = Some(now);
             match fetch().await {
                 Ok(tracks) => {
-                    slot.entry = Some(Entry { tracks, for_track: track.map(str::to_owned), at: Instant::now() });
+                    slot.entry = Some(Entry {
+                        tracks,
+                        for_track: track.map(str::to_owned),
+                        at: Instant::now(),
+                    });
                     slot.last_error = None;
                     slot.blocked_until = None;
                 }
                 Err(SourceError::RateLimited(secs)) => {
-                    eprintln!("spotify: лимит запросов, пауза {secs} с");
+                    crate::applog::log!("spotify: лимит запросов, пауза {secs} с");
                     slot.blocked_until = Some(Instant::now() + Duration::from_secs(secs.max(1)));
                 }
                 Err(e) => slot.last_error = Some(e.to_string()),
             }
         }
-        let tracks = slot.entry.as_ref().map(|e| e.tracks.clone()).unwrap_or_default();
+        let tracks = slot
+            .entry
+            .as_ref()
+            .map(|e| e.tracks.clone())
+            .unwrap_or_default();
         (tracks, slot.error_now(Instant::now()))
     }
 }
@@ -156,26 +175,51 @@ mod tests {
         let ttl = Duration::from_secs(600);
         let long_ago = now - Duration::from_secs(60);
         let mut slot = Slot {
-            entry: Some(Entry { tracks: vec![], for_track: Some("a".into()), at: long_ago }),
+            entry: Some(Entry {
+                tracks: vec![],
+                for_track: Some("a".into()),
+                at: long_ago,
+            }),
             last_attempt: Some(long_ago),
             ..Default::default()
         };
-        assert!(!slot.should_fetch(now, Some("a"), ttl, false), "тот же трек, срок не вышел");
-        assert!(slot.should_fetch(now, Some("b"), ttl, false), "сменился трек");
-        assert!(slot.should_fetch(now, Some("a"), ttl, true), "кнопка «Обновить»");
-        assert!(slot.should_fetch(now, Some("a"), Duration::from_secs(30), false), "срок вышел");
+        assert!(
+            !slot.should_fetch(now, Some("a"), ttl, false),
+            "тот же трек, срок не вышел"
+        );
+        assert!(
+            slot.should_fetch(now, Some("b"), ttl, false),
+            "сменился трек"
+        );
+        assert!(
+            slot.should_fetch(now, Some("a"), ttl, true),
+            "кнопка «Обновить»"
+        );
+        assert!(
+            slot.should_fetch(now, Some("a"), Duration::from_secs(30), false),
+            "срок вышел"
+        );
 
         slot.blocked_until = Some(now + Duration::from_secs(66172));
-        assert!(!slot.should_fetch(now, Some("b"), ttl, true), "во время блокировки — никогда");
+        assert!(
+            !slot.should_fetch(now, Some("b"), ttl, true),
+            "во время блокировки — никогда"
+        );
         assert!(slot.error_now(now).unwrap().contains("18 ч 22 мин"));
     }
 
     #[tokio::test]
     async fn rate_limit_keeps_old_list() {
         let cache = ListCache::new(Duration::from_secs(600));
-        cache.get(Some("a"), false, || async { Ok(vec![track("x")]) }).await;
+        cache
+            .get(Some("a"), false, || async { Ok(vec![track("x")]) })
+            .await;
         cache.slot.lock().await.last_attempt = None;
-        let (tracks, err) = cache.get(Some("b"), false, || async { Err(SourceError::RateLimited(3600)) }).await;
+        let (tracks, err) = cache
+            .get(Some("b"), false, || async {
+                Err(SourceError::RateLimited(3600))
+            })
+            .await;
         assert_eq!(tracks.len(), 1, "старый список остался");
         assert!(err.unwrap().contains("1 ч"));
     }

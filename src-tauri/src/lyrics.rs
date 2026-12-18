@@ -22,9 +22,13 @@ const DURATION_TOLERANCE_S: f64 = 3.0;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Lyrics {
     /// Текст с таймкодами: можно показывать как караоке.
-    Synced { lines: Vec<LyricLine> },
+    Synced {
+        lines: Vec<LyricLine>,
+    },
     /// Только текст, без времени.
-    Plain { lines: Vec<String> },
+    Plain {
+        lines: Vec<String>,
+    },
     Instrumental,
     NotFound,
 }
@@ -56,7 +60,11 @@ impl LyricsService {
     pub fn new(http: reqwest::Client, cache_dir: PathBuf) -> Self {
         let dir = cache_dir.join("lyrics");
         let _ = std::fs::create_dir_all(&dir);
-        Self { http, dir, memory: Mutex::new(HashMap::new()) }
+        Self {
+            http,
+            dir,
+            memory: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Текст из кеша, если он там есть (без запросов в сеть).
@@ -78,7 +86,11 @@ impl LyricsService {
             Ok(l) => l,
             // Сеть недоступна — не запоминаем промах, попробуем позже.
             Err(e) => {
-                eprintln!("lyrics: {} — {}", track.title, crate::source::error_chain(&e));
+                crate::applog::log!(
+                    "lyrics: {} — {}",
+                    track.title,
+                    crate::source::error_chain(&e)
+                );
                 return Lyrics::NotFound;
             }
         };
@@ -92,12 +104,18 @@ impl LyricsService {
         }
         let bytes = tokio::fs::read(self.path_for(track_id)).await.ok()?;
         let entry: CacheEntry = serde_json::from_slice(&bytes).ok()?;
-        self.memory.lock().await.insert(track_id.to_string(), entry.clone());
+        self.memory
+            .lock()
+            .await
+            .insert(track_id.to_string(), entry.clone());
         Some(entry)
     }
 
     async fn store(&self, track_id: &str, lyrics: &Lyrics) {
-        let entry = CacheEntry { fetched_at_ms: now_ms(), lyrics: lyrics.clone() };
+        let entry = CacheEntry {
+            fetched_at_ms: now_ms(),
+            lyrics: lyrics.clone(),
+        };
         if let Ok(json) = serde_json::to_vec(&entry) {
             let _ = tokio::fs::write(self.path_for(track_id), json).await;
         }
@@ -107,7 +125,13 @@ impl LyricsService {
     fn path_for(&self, track_id: &str) -> PathBuf {
         let safe: String = track_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.dir.join(format!("{safe}.json"))
     }
@@ -141,7 +165,10 @@ impl LyricsService {
         let found: Vec<LrclibRecord> = self
             .http
             .get(format!("{LRCLIB}/search"))
-            .query(&[("track_name", title.as_str()), ("artist_name", artist.as_str())])
+            .query(&[
+                ("track_name", title.as_str()),
+                ("artist_name", artist.as_str()),
+            ])
             .timeout(Duration::from_secs(8))
             .send()
             .await?
@@ -162,9 +189,11 @@ fn to_lyrics(rec: LrclibRecord) -> Option<Lyrics> {
             return Some(Lyrics::Synced { lines });
         }
     }
-    rec.plain_lyrics.filter(|s| !s.trim().is_empty()).map(|p| Lyrics::Plain {
-        lines: p.lines().map(|l| l.trim().to_string()).collect(),
-    })
+    rec.plain_lyrics
+        .filter(|s| !s.trim().is_empty())
+        .map(|p| Lyrics::Plain {
+            lines: p.lines().map(|l| l.trim().to_string()).collect(),
+        })
 }
 
 /// Из результатов поиска берём подходящий по длительности, текст с таймкодами — в приоритете.
@@ -173,7 +202,13 @@ fn pick_best(records: Vec<LrclibRecord>, duration_s: f64) -> Option<Lyrics> {
         .into_iter()
         .filter(|r| (r.duration - duration_s).abs() <= DURATION_TOLERANCE_S)
         .collect();
-    close.sort_by_key(|r| if r.synced_lyrics.as_deref().is_some_and(|s| !s.is_empty()) { 0 } else { 1 });
+    close.sort_by_key(|r| {
+        if r.synced_lyrics.as_deref().is_some_and(|s| !s.is_empty()) {
+            0
+        } else {
+            1
+        }
+    });
     close.into_iter().find_map(to_lyrics)
 }
 
@@ -184,7 +219,15 @@ pub fn clean_title(title: &str) -> String {
         t.truncate(idx);
     }
     let lower = t.to_lowercase();
-    for marker in ["(feat", "(ft.", "(with ", "(remaster", "[feat", "(live", "(radio edit"] {
+    for marker in [
+        "(feat",
+        "(ft.",
+        "(with ",
+        "(remaster",
+        "[feat",
+        "(live",
+        "(radio edit",
+    ] {
         if let Some(idx) = lower.find(marker) {
             t.truncate(idx);
             break;
