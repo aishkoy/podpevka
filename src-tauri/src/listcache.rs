@@ -72,6 +72,12 @@ impl ListCache {
         }
     }
 
+    /// То, что уже загружено, без обращения к Spotify.
+    pub async fn cached(&self) -> Vec<TrackInfo> {
+        let slot = self.slot.lock().await;
+        slot.entry.as_ref().map(|e| e.tracks.clone()).unwrap_or_default()
+    }
+
     /// Список из кэша или, если пора, свежий. Ошибка идёт рядом со списком:
     /// старые данные лучше пустоты.
     pub async fn get<F, Fut>(

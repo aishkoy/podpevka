@@ -54,8 +54,7 @@ export type PlayerCommand =
   | { type: "pause" }
   | { type: "next" }
   | { type: "previous" }
-  | { type: "seek"; position_ms: number }
-  | { type: "skip_to"; steps: number };
+  | { type: "seek"; position_ms: number };
 
 export type Backdrop = "shadow" | "outline" | "panel";
 

@@ -4,7 +4,7 @@ import type { LyricLine, Playback } from "./types";
 const LAST_LINE_MS = 6000;
 
 /**
- * Текущая позиция в треке. Источник присылает позицию раз в секунду,
+ * Текущая позиция в треке. Источник присылает позицию раз в несколько секунд,
  * а между ответами мы досчитываем её сами, чтобы текст шёл плавно.
  */
 export function positionAt(pb: Playback | null, nowMs: number, offsetMs = 0): number {

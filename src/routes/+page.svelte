@@ -134,10 +134,10 @@
     busy = true;
     error = "";
     try {
-      await invoke("player_control", { command: { type: "skip_to", steps: index + 1 } });
-      // Пропущенные треки Spotify из очереди убирает — покажем это сразу.
+      await invoke("play_from_queue", { track: queue[index].track });
+      // Играть будет выбранный трек и всё, что за ним, — покажем это сразу.
+      // Свежий список придёт сам, когда Spotify сообщит о смене трека.
       queue = queue.slice(index + 1);
-      setTimeout(() => refreshLibrary(true), 1500);
     } catch (e) {
       error = String(e);
     } finally {

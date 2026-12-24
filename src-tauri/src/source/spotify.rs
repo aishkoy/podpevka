@@ -182,9 +182,20 @@ impl Spotify {
     }
 
     async fn request(&self, method: Method, path: &str) -> Result<reqwest::Response, SourceError> {
+        self.send(method, path, None).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<reqwest::Response, SourceError> {
         let token = self.access_token().await?;
         let mut req = self.http.request(method.clone(), format!("{API}{path}")).bearer_auth(token);
-        if method != Method::GET {
+        if let Some(body) = body {
+            req = req.json(&body);
+        } else if method != Method::GET {
             // Spotify отвечает 411 на PUT/POST без Content-Length. Пустое тело
             // hyper считает отсутствующим и заголовок не ставит — задаём явно.
             req = req.header(reqwest::header::CONTENT_LENGTH, 0);
@@ -273,22 +284,30 @@ impl MusicSource for Spotify {
             PlayerCommand::Seek { position_ms } => {
                 (Method::PUT, format!("/me/player/seek?position_ms={position_ms}"))
             }
-            PlayerCommand::SkipTo { steps } => {
-                // У Spotify нет «перейти к N-му треку очереди», а запуск трека
-                // по URI сбросил бы плейлист и очередь. Поэтому листаем вперёд
-                // N раз: как если бы человек нажал «следующий» несколько раз.
-                for i in 0..steps.clamp(1, 50) {
-                    if i > 0 {
-                        // Без паузы телефон иногда теряет часть переключений.
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                    self.request(Method::POST, "/me/player/next").await?;
-                }
-                return Ok(());
-            }
         };
         self.request(method, &path).await.map(|_| ())
     }
+
+    async fn play_tracks(&self, tracks: &[TrackInfo]) -> Result<(), SourceError> {
+        let body = play_body(tracks)
+            .ok_or_else(|| SourceError::Other("этот трек нельзя включить отсюда".into()))?;
+        self.send(Method::PUT, "/me/player/play", Some(body)).await.map(|_| ())
+    }
+}
+
+/// Адрес трека для Spotify. Локальные файлы через Web API не включить.
+fn track_uri(track: &TrackInfo) -> Option<String> {
+    let id = track.id.strip_prefix("spotify:")?;
+    (!id.contains(':')).then(|| format!("spotify:track:{id}"))
+}
+
+/// Тело запроса «играть»: выбранный трек и то, что шло в очереди за ним.
+/// `offset` нужен, чтобы при включённом перемешивании начать именно с выбранного.
+fn play_body(tracks: &[TrackInfo]) -> Option<serde_json::Value> {
+    let (first, rest) = tracks.split_first()?;
+    let mut uris = vec![track_uri(first)?];
+    uris.extend(rest.iter().filter_map(track_uri));
+    Some(serde_json::json!({ "uris": uris, "offset": { "position": 0 } }))
 }
 
 /// Принимает один HTTP-запрос от браузера и достаёт из него `code`.
@@ -439,6 +458,30 @@ mod tests {
         assert_eq!(track.artists, vec!["А", "Б"]);
         assert_eq!(track.image_url.as_deref(), Some("small"));
         assert_eq!(state.device.unwrap().r#type, "Smartphone");
+    }
+
+    #[test]
+    fn play_body_starts_with_chosen_track() {
+        let track = |id: &str| TrackInfo {
+            id: id.into(),
+            title: String::new(),
+            artists: vec![],
+            album: String::new(),
+            duration_ms: 0,
+            image_url: None,
+        };
+        let local = "spotify:spotify:local:a:b:c:1";
+        let body = play_body(&[track("spotify:b"), track(local), track("spotify:c")]).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "uris": ["spotify:track:b", "spotify:track:c"],
+                "offset": { "position": 0 }
+            })
+        );
+        // Локальный файл включить нельзя — не запускаем вместо него другой трек.
+        assert!(play_body(&[track(local), track("spotify:c")]).is_none());
+        assert!(play_body(&[]).is_none());
     }
 
     #[test]

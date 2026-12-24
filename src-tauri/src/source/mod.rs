@@ -43,8 +43,6 @@ pub enum PlayerCommand {
     Next,
     Previous,
     Seek { position_ms: u64 },
-    /// Перейти к треку из очереди: `steps` — его номер в очереди, начиная с 1.
-    SkipTo { steps: u32 },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,4 +90,6 @@ pub trait MusicSource: Send + Sync {
     /// Недавно прослушанные треки.
     async fn recent(&self) -> Result<Vec<TrackInfo>, SourceError>;
     async fn control(&self, cmd: PlayerCommand) -> Result<(), SourceError>;
+    /// Сразу включить первый трек списка, остальные — следом за ним.
+    async fn play_tracks(&self, tracks: &[TrackInfo]) -> Result<(), SourceError>;
 }

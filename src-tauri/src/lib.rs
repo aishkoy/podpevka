@@ -24,13 +24,14 @@ use source::{MusicSource, Playback, PlayerCommand, TrackInfo};
 const PREFETCH_AHEAD: usize = 3;
 /// Как часто спрашивать Spotify, что играет: пока музыка идёт — часто, ради
 /// синхронизации; на паузе и без плеера — реже, чтобы не тратить лимит запросов.
+/// Если музыку включили с телефона, текст оживёт с задержкой до POLL_PAUSED.
 ///
 /// Между опросами текст движется по часам компьютера, так что редкий опрос
 /// не делает караоке дёрганым — только перемотка на телефоне догоняется
 /// с задержкой до POLL_PLAYING.
 const POLL_PLAYING: Duration = Duration::from_secs(5);
-const POLL_PAUSED: Duration = Duration::from_secs(3);
-const POLL_IDLE: Duration = Duration::from_secs(6);
+const POLL_PAUSED: Duration = Duration::from_secs(10);
+const POLL_IDLE: Duration = Duration::from_secs(15);
 /// Сколько живут списки, если трек не меняется: очередь можно поправить
 /// с телефона, а «недавно прослушанное» без смены трека почти не меняется.
 const QUEUE_TTL: Duration = Duration::from_secs(120);
@@ -291,13 +292,35 @@ async fn player_control(state: State<'_>, command: PlayerCommand) -> Result<(), 
         .control(command)
         .await
         .map_err(|e| e.to_string())?;
-    // Spotify применяет команду не мгновенно — спросим его чуть позже.
-    let state = state.inner().clone();
+    poll_soon(state.inner().clone());
+    Ok(())
+}
+
+/// Включить трек из очереди сразу, не пролистывая те, что перед ним.
+#[tauri::command]
+async fn play_from_queue(state: State<'_>, track: TrackInfo) -> Result<(), String> {
+    // Вместе с треком отдаём то, что шло за ним, иначе после него будет тишина.
+    let mut tracks = state.queue.cached().await;
+    match tracks.iter().position(|t| t.id == track.id) {
+        Some(i) => drop(tracks.drain(..i)),
+        // Очередь успела обновиться — включаем хотя бы сам трек.
+        None => tracks = vec![track],
+    }
+    state
+        .source()
+        .play_tracks(&tracks)
+        .await
+        .map_err(|e| e.to_string())?;
+    poll_soon(state.inner().clone());
+    Ok(())
+}
+
+/// Spotify применяет команду не мгновенно — спросим его чуть позже.
+fn poll_soon(state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(400)).await;
         state.poll_now.notify_one();
     });
-    Ok(())
 }
 
 #[tauri::command]
@@ -410,7 +433,7 @@ fn place_bottom_center(window: &WebviewWindow) {
 
 // ---------- Опрос плеера ----------
 
-/// Раз в секунду спрашиваем источник, что играет, и рассылаем окнам.
+/// Время от времени (см. next_poll_delay) спрашиваем источник, что играет, и рассылаем окнам.
 /// При смене трека загружаем текст и заранее подтягиваем тексты из очереди.
 async fn poll_loop(app: AppHandle, state: Arc<AppState>) {
     let mut last_track: Option<String> = None;
@@ -648,9 +671,9 @@ mod tests {
         );
         assert_eq!(
             next_poll_delay(Some(&pb(10_000, false))),
-            Duration::from_secs(3)
+            Duration::from_secs(10)
         );
-        assert_eq!(next_poll_delay(None), Duration::from_secs(6));
+        assert_eq!(next_poll_delay(None), Duration::from_secs(15));
     }
 
     #[test]
@@ -768,6 +791,7 @@ pub fn run() {
             lyrics_for,
             library,
             player_control,
+            play_from_queue,
             set_offset,
             get_appearance,
             set_appearance,
